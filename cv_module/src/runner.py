@@ -13,7 +13,7 @@ import cv2
 
 from cv_module.src.client import BackendTelemetryClient
 from cv_module.src.density import DEFAULT_APPROACH_CAPACITY, DensityEstimator
-from cv_module.src.detector import YOLOVehicleDetector, draw_detections
+from cv_module.src.detector import DEFAULT_WEIGHTS_PATH, YOLOVehicleDetector, draw_detections
 from cv_module.src.tracker import VehicleTracker
 from traffic_contracts import TrafficDensity
 
@@ -57,16 +57,17 @@ def run_pipeline(
     intersection_id: str = "INT-01",
     source_id: str = "cam-int01",
     rois_path: str | Path = DEFAULT_ROI_CONFIG,
-    weights_path: str = "yolov8n.pt",
+    weights_path: str = DEFAULT_WEIGHTS_PATH,
     conf_threshold: float = 0.35,
     device: str = "cpu",
     default_capacity: int = DEFAULT_APPROACH_CAPACITY,
-    backend_url: str = "http://localhost:8000",
+    backend_url: str = "http://127.0.0.1:8000",
     sample_every: int = 1,
     max_frames: int | None = None,
     display: bool = False,
     output_video: str | None = None,
     dry_run: bool = False,
+    client: BackendTelemetryClient | None = None,
 ) -> int:
     """Execute the end-to-end CV detection, tracking, density, and telemetry pipeline."""
     detector = YOLOVehicleDetector(
@@ -90,7 +91,8 @@ def run_pipeline(
 
     estimator = DensityEstimator.from_config_file(rois_path, default_capacity=default_capacity)
     tracker = VehicleTracker()
-    client = None if dry_run else BackendTelemetryClient(backend_url=backend_url)
+    if not dry_run and client is None:
+        client = BackendTelemetryClient(backend_url=backend_url)
 
     cam_cfg = estimator.resolve_camera_config(source_id=source_id, intersection_id=intersection_id)
     rois_raw = (
@@ -108,6 +110,8 @@ def run_pipeline(
     writer: cv2.VideoWriter | None = None
     frame_idx = 0
     processed_count = 0
+    telemetry_sent = 0
+    telemetry_failed = 0
 
     try:
         while True:
@@ -145,7 +149,11 @@ def run_pipeline(
             )
 
             if client is not None:
-                client.send_density_safe(payload)
+                resp = client.send_density_safe(payload)
+                if resp is not None:
+                    telemetry_sent += 1
+                else:
+                    telemetry_failed += 1
 
             if display or output_video:
                 annotated = draw_detections(frame, payload.detections, rois=rois_raw)
@@ -170,10 +178,12 @@ def run_pipeline(
             cv2.destroyAllWindows()
 
     logger.info(
-        "Pipeline finished. processed_frames=%d unique_vehicles=%d unique_by_class=%s",
+        "Pipeline finished. processed_frames=%d unique_vehicles=%d unique_by_class=%s telemetry_sent=%d telemetry_failed=%d",
         processed_count,
         tracker.total_unique_vehicles,
         estimator.get_unique_counts()["by_class"],
+        telemetry_sent,
+        telemetry_failed,
     )
     return 0
 
@@ -184,7 +194,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--intersection", default="INT-01", help="Target canonical intersection ID")
     parser.add_argument("--source-id", default="cam-int01", help="Camera source ID in ROI config")
     parser.add_argument("--rois", default=str(DEFAULT_ROI_CONFIG), help="Path to camera_rois.json")
-    parser.add_argument("--weights", default="yolov8n.pt", help="Path to YOLO model weights")
+    parser.add_argument("--weights", default=DEFAULT_WEIGHTS_PATH, help="Path to YOLO model weights")
     parser.add_argument("--conf", type=float, default=0.35, help="Detection confidence threshold")
     parser.add_argument("--device", default="cpu", help="Inference device ('cpu' or CUDA device)")
     parser.add_argument(
@@ -193,7 +203,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=DEFAULT_APPROACH_CAPACITY,
         help="Default road capacity C_i when not specified per ROI",
     )
-    parser.add_argument("--backend-url", default="http://localhost:8000", help="FastAPI base URL")
+    parser.add_argument("--backend-url", default="http://127.0.0.1:8000", help="FastAPI base URL")
     parser.add_argument("--sample-every", type=int, default=1, help="Process every Nth frame")
     parser.add_argument("--max-frames", type=int, default=None, help="Stop after N processed frames")
     parser.add_argument("--display", action="store_true", help="Display annotated OpenCV window")
