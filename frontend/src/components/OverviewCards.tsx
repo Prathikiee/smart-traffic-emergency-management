@@ -34,6 +34,9 @@ export function OverviewCards({
     6;
 
   const anyTelemetry = intersections.some(hasIntersectionTelemetry);
+  const liveCvCount = intersections.filter(
+    (i) => i.telemetry_source === "cv_live"
+  ).length;
   const totalVehicles = intersections.reduce(
     (sum, item) => sum + getIntersectionVehicleCount(item),
     0
@@ -63,7 +66,9 @@ export function OverviewCards({
           </div>
           <div className="kpi-value">{totalIntersections}</div>
           <div className="kpi-foot">
-            {snapshot?.topology.city_name ?? "MetroGrid-6"} canonical nodes
+            {liveCvCount > 0
+              ? `${liveCvCount}/${totalIntersections} reporting LIVE CV`
+              : `${snapshot?.topology.city_name ?? "MetroGrid-6"} canonical nodes`}
           </div>
         </div>
 
@@ -76,9 +81,11 @@ export function OverviewCards({
           <div className="kpi-foot">
             {!snapshot
               ? "Waiting for backend state"
-              : anyTelemetry
-                ? "Sum across active CV approaches"
-                : "Awaiting CV telemetry feed"}
+              : liveCvCount > 0
+                ? "Includes live CV camera detections"
+                : anyTelemetry
+                  ? "From mock / simulation telemetry"
+                  : "No CV telemetry arrived yet"}
           </div>
         </div>
 

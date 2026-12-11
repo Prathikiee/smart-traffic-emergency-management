@@ -33,6 +33,16 @@ export function Header({
         ? "warn"
         : "error";
 
+  const wsLabel =
+    wsStatus === "connected"
+      ? "LIVE WS"
+      : wsStatus === "connecting"
+        ? "CONNECTING"
+        : "DISCONNECTED";
+
+  const modePillClass =
+    mode === "cv_live" ? "ok" : mode === "hybrid" ? "info" : "warn";
+
   return (
     <header className="top-header">
       <div className="header-left">
@@ -42,11 +52,11 @@ export function Header({
         <div className="header-meta">
           <span>Grid: {cityName}</span>
           <span>·</span>
-          <span>
-            Mode:{" "}
-            <strong style={{ color: modeInfo.isDemo ? "#fcd34d" : "#6ee7b7" }}>
-              {modeInfo.label}
-            </strong>
+          <span
+            className={`status-pill ${modePillClass}`}
+            style={{ padding: "0.14rem 0.55rem", fontSize: "0.7rem" }}
+          >
+            {modeInfo.badgeText}
           </span>
           {health && (
             <>
@@ -69,12 +79,12 @@ export function Header({
             className={`dot ${backendConnected ? "pulse" : ""}`}
             style={{ backgroundColor: backendConnected ? "#10b981" : "#ef4444" }}
           />
-          Backend: {backendConnected ? "Online" : "Unavailable"}
+          Backend: {backendConnected ? "Online" : "Disconnected"}
         </span>
 
         <span className={`status-pill ${wsBadgeClass}`}>
           {wsStatus === "connected" ? <Wifi size={13} /> : <WifiOff size={13} />}
-          WS: {wsStatus}
+          WS: {wsLabel}
         </span>
 
         <button

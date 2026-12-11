@@ -2,6 +2,8 @@ import { Network } from "lucide-react";
 import type { Direction, IntersectionLiveState } from "../types/contracts";
 import {
   formatControlMode,
+  formatTelemetrySource,
+  formatTime,
   getCongestionColor,
   getCongestionLabel,
   getIntersectionVehicleCount,
@@ -45,11 +47,21 @@ export function IntersectionGrid({
       ) : (
         <div className="intersection-grid">
           {intersections.map((item) => {
-            const { config, signal, avg_density, congestion_level, latest_recommendation } =
-              item;
+            const {
+              config,
+              signal,
+              avg_density,
+              congestion_level,
+              latest_recommendation,
+              telemetry_source,
+              last_source_id,
+              last_frame_id,
+              last_telemetry_at,
+            } = item;
             const vehicleCount = getIntersectionVehicleCount(item);
             const telemetryAvailable = hasIntersectionTelemetry(item);
             const congestionColor = getCongestionColor(congestion_level);
+            const sourceInfo = formatTelemetrySource(telemetry_source);
             const isPreempted = signal.control_mode === "preempted";
 
             const nsRec =
@@ -68,7 +80,28 @@ export function IntersectionGrid({
               >
                 <div className="int-card-top">
                   <div>
-                    <div className="int-id">{config.intersection_id}</div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "0.45rem",
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span className="int-id">{config.intersection_id}</span>
+                      <span
+                        className="badge"
+                        style={{
+                          backgroundColor: `${sourceInfo.color}1e`,
+                          color: sourceInfo.color,
+                          border: `1px solid ${sourceInfo.color}55`,
+                          fontSize: "0.66rem",
+                          padding: "0.12rem 0.45rem",
+                        }}
+                      >
+                        {sourceInfo.label}
+                      </span>
+                    </div>
                     <div className="int-name">{config.name}</div>
                   </div>
                   <span
@@ -138,10 +171,11 @@ export function IntersectionGrid({
                     justifyContent: "space-between",
                     fontSize: "0.75rem",
                     color: "var(--text-secondary)",
+                    gap: "0.5rem",
                   }}
                 >
                   <span>
-                    Mode:{" "}
+                    Signal:{" "}
                     <strong
                       style={{
                         color: isPreempted ? "#fca5a5" : "#93c5fd",
@@ -149,11 +183,30 @@ export function IntersectionGrid({
                     >
                       {formatControlMode(signal.control_mode)}
                     </strong>
+                    {latest_recommendation && (
+                      <span style={{ color: "#6ee7b7", marginLeft: "0.35rem" }}>
+                        (-{latest_recommendation.estimated_wait_reduction_pct.toFixed(1)}% wait)
+                      </span>
+                    )}
                   </span>
                   <span className="mono" style={{ color: "var(--text-muted)" }}>
-                    {signal.reason}
+                    {last_telemetry_at
+                      ? `Updated ${formatTime(last_telemetry_at)}`
+                      : "No updates yet"}
                   </span>
                 </div>
+
+                {(last_source_id || last_frame_id !== null && last_frame_id !== undefined) && (
+                  <div
+                    className="mono"
+                    style={{ fontSize: "0.7rem", color: "var(--text-muted)" }}
+                  >
+                    Source: {last_source_id ?? "—"}
+                    {last_frame_id !== null && last_frame_id !== undefined
+                      ? ` · Frame #${last_frame_id}`
+                      : ""}
+                  </div>
+                )}
 
                 <div className="approach-list">
                   {telemetryAvailable ? (
@@ -172,7 +225,7 @@ export function IntersectionGrid({
                     )
                   ) : (
                     <div className="empty-note">
-                      No CV approach telemetry received yet
+                      No CV telemetry has arrived for this intersection yet.
                     </div>
                   )}
                 </div>

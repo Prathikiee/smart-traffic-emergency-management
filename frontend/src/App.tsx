@@ -158,26 +158,55 @@ export function App() {
             approaches: Partial<Record<Direction, ApproachDensity>>;
             avg_density: number;
             congestion_level: CongestionLevel;
+            total_detected_vehicles?: number;
+            telemetry_source?: string;
+            last_source_id?: string | null;
+            last_frame_id?: number | null;
           };
           setSnapshot((prev) => {
             if (!prev || !prev.intersections[payload.intersection_id]) return prev;
             const current = prev.intersections[payload.intersection_id];
+            const updatedIntersections = {
+              ...prev.intersections,
+              [payload.intersection_id]: {
+                ...current,
+                approaches: payload.approaches,
+                avg_density: payload.avg_density,
+                congestion_level: payload.congestion_level,
+                total_detected_vehicles:
+                  payload.total_detected_vehicles ?? current.total_detected_vehicles,
+                telemetry_source:
+                  payload.telemetry_source ?? current.telemetry_source,
+                last_source_id: payload.last_source_id ?? current.last_source_id,
+                last_frame_id: payload.last_frame_id ?? current.last_frame_id,
+                last_telemetry_at: msg.timestamp,
+              },
+            };
+            const vals = Object.values(updatedIntersections);
+            const avgNetDensity = vals.length
+              ? Number(
+                  (
+                    vals.reduce((sum, s) => sum + s.avg_density, 0) / vals.length
+                  ).toFixed(3)
+                )
+              : 0;
             return {
               ...prev,
-              intersections: {
-                ...prev.intersections,
-                [payload.intersection_id]: {
-                  ...current,
-                  approaches: payload.approaches,
-                  avg_density: payload.avg_density,
-                  congestion_level: payload.congestion_level,
-                },
+              intersections: updatedIntersections,
+              metrics: {
+                ...prev.metrics,
+                avg_network_density: avgNetDensity,
+                avg_wait_time_sec: Number((12 + avgNetDensity * 35).toFixed(1)),
               },
             };
           });
+          // Keep network edge weights in sync with incoming density updates
+          void fetchNetworkWeights()
+            .then(setEdgeWeights)
+            .catch(() => {});
           pushEvent(
             "DENSITY_UPDATE",
-            `${payload.intersection_id} density ${Math.round(payload.avg_density * 100)}% (${payload.congestion_level})`,
+            `${payload.intersection_id} (${payload.telemetry_source ?? "telemetry"}) density ${Math.round(payload.avg_density * 100)}% (${payload.congestion_level})`,
             msg.timestamp
           );
           break;
@@ -191,22 +220,50 @@ export function App() {
           setSnapshot((prev) => {
             if (!prev || !prev.intersections[payload.signal.intersection_id]) return prev;
             const current = prev.intersections[payload.signal.intersection_id];
+            const updatedIntersections = {
+              ...prev.intersections,
+              [payload.signal.intersection_id]: {
+                ...current,
+                signal: payload.signal,
+                latest_recommendation:
+                  payload.recommendation ?? current.latest_recommendation,
+              },
+            };
+            const preemptedCount = Object.values(updatedIntersections).filter(
+              (s) => s.signal.control_mode === "preempted"
+            ).length;
             return {
               ...prev,
-              intersections: {
-                ...prev.intersections,
-                [payload.signal.intersection_id]: {
-                  ...current,
-                  signal: payload.signal,
-                  latest_recommendation:
-                    payload.recommendation ?? current.latest_recommendation,
-                },
+              intersections: updatedIntersections,
+              metrics: {
+                ...prev.metrics,
+                preempted_intersections: preemptedCount,
               },
             };
           });
           pushEvent(
             "SIGNAL_UPDATE",
             `${payload.signal.intersection_id} phase ${payload.signal.current_phase_id} (${payload.signal.control_mode})`,
+            msg.timestamp
+          );
+          break;
+        }
+        case "SYSTEM_STATUS": {
+          const payload = msg.payload as {
+            component?: string;
+            status?: string;
+            detail?: string;
+          };
+          const detail = payload?.detail ?? "";
+          const modeMatch = detail.match(/mode=(mock|cv_live|sumo|hybrid)/);
+          if (modeMatch) {
+            const nextMode = modeMatch[1] as DashboardSnapshot["mode"];
+            setSnapshot((prev) => (prev ? { ...prev, mode: nextMode } : prev));
+            setHealth((prev) => (prev ? { ...prev, mode: nextMode } : prev));
+          }
+          pushEvent(
+            "SYSTEM_STATUS",
+            `${payload?.component ?? "system"}: ${payload?.status ?? "update"}${detail ? ` (${detail})` : ""}`,
             msg.timestamp
           );
           break;
@@ -349,9 +406,18 @@ export function App() {
           {backendConnected && currentMode === "mock" && (
             <div className="banner demo">
               <span>
-                <strong>Mock / Demo Mode Active:</strong> Baseline signal timings and
-                initial zero-density telemetry are shown until live CV or simulation
-                streams publish updates.
+                <strong>MOCK / SIMULATION Mode:</strong> Baseline signal timings and
+                simulated/initial telemetry are displayed. No live CV camera feeds have
+                reported yet.
+              </span>
+            </div>
+          )}
+
+          {backendConnected && currentMode === "hybrid" && (
+            <div className="banner demo">
+              <span>
+                <strong>HYBRID Mode:</strong> Live CV telemetry is active on one or more
+                intersections while remaining intersections await live feeds.
               </span>
             </div>
           )}
