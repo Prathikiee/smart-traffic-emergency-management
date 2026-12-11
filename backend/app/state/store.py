@@ -4,6 +4,7 @@ import asyncio
 from collections import deque
 from datetime import datetime, timezone
 import time
+from typing import TYPE_CHECKING
 
 from traffic_contracts import (
     AdaptiveTimingRecommendation,
@@ -18,6 +19,7 @@ from traffic_contracts import (
     EmergencyStatus,
     IntersectionLiveState,
     PhaseTiming,
+    RoadEdgeConfig,
     SignalColor,
     SignalControlMode,
     SignalTiming,
@@ -25,6 +27,9 @@ from traffic_contracts import (
     TrafficDensity,
     V2VMessage,
 )
+
+if TYPE_CHECKING:
+    from ..services.signal_engine import AdaptiveSignalEngine
 
 
 def _utc_now() -> datetime:
@@ -56,6 +61,9 @@ class TrafficStateStore:
 
         self.intersections: dict[str, IntersectionLiveState] = {}
         self.edge_weights: dict[str, EdgeWeight] = {}
+        self._edge_configs: dict[str, RoadEdgeConfig] = {
+            edge.edge_id: edge for edge in topology.edges
+        }
         self.active_emergencies: dict[str, EmergencyAlert] = {}
         self.active_routes: dict[str, EmergencyRoute] = {}
         self.recent_v2v_messages: deque[V2VMessage] = deque(maxlen=100)
@@ -121,63 +129,115 @@ class TrafficStateStore:
     async def apply_cv_telemetry(
         self,
         payload: TrafficDensity,
+        signal_engine: "AdaptiveSignalEngine | None" = None,
         recommendation: AdaptiveTimingRecommendation | None = None,
-    ) -> IntersectionLiveState:
-        """Store incoming CV density update and recalculate linked edge weights."""
+        source_kind: str = "cv_live",
+        skip_if_live_cv: bool = False,
+    ) -> tuple[IntersectionLiveState, AdaptiveTimingRecommendation | None, bool]:
+        """Store incoming CV density update, compute adaptive timing, and update edge weights.
+
+        Returns ``(live_state, recommendation, mode_changed)``.
+        """
         async with self._lock:
             state = self.intersections.get(payload.intersection_id)
             if state is None:
                 raise KeyError(f"Unknown intersection_id: {payload.intersection_id}")
 
+            if skip_if_live_cv and state.telemetry_source == "cv_live":
+                return (
+                    state.model_copy(deep=True),
+                    state.latest_recommendation.model_copy(deep=True)
+                    if state.latest_recommendation is not None
+                    else None,
+                    False,
+                )
+
+            approach_edge_map = {
+                cfg.approach_id: cfg.incoming_edge_id for cfg in state.config.approaches
+            }
+
             for approach in payload.approaches:
-                state.approaches[approach.direction] = approach
-                # Propagate approach density onto the incoming road edge for NetworkX routing
-                for cfg_approach in state.config.approaches:
-                    if cfg_approach.approach_id == approach.approach_id:
-                        edge_weight = self.edge_weights.get(cfg_approach.incoming_edge_id)
-                        edge_cfg = next(
-                            (e for e in self.topology.edges if e.edge_id == cfg_approach.incoming_edge_id),
-                            None,
-                        )
-                        if edge_weight is not None and edge_cfg is not None:
-                            effective_speed = max(
-                                2.0,
-                                edge_cfg.speed_limit_mps * (1.0 - 0.75 * approach.density_score),
-                            )
-                            self.edge_weights[edge_cfg.edge_id] = EdgeWeight(
-                                edge_id=edge_cfg.edge_id,
-                                from_intersection=edge_cfg.from_intersection,
-                                to_intersection=edge_cfg.to_intersection,
-                                density_score=approach.density_score,
-                                congestion_level=approach.congestion_level,
-                                effective_speed_mps=round(effective_speed, 2),
-                                travel_time_sec=round(edge_cfg.length_m / effective_speed, 2),
-                                blocked=edge_weight.blocked,
-                            )
+                state.approaches[approach.direction] = approach.model_copy(deep=True)
+                incoming_edge_id = approach_edge_map.get(approach.approach_id)
+                if incoming_edge_id is None:
+                    continue
+                edge_weight = self.edge_weights.get(incoming_edge_id)
+                edge_cfg = self._edge_configs.get(incoming_edge_id)
+                if edge_weight is not None and edge_cfg is not None:
+                    effective_speed = max(
+                        2.0,
+                        edge_cfg.speed_limit_mps * (1.0 - 0.75 * approach.density_score),
+                    )
+                    self.edge_weights[edge_cfg.edge_id] = EdgeWeight(
+                        edge_id=edge_cfg.edge_id,
+                        from_intersection=edge_cfg.from_intersection,
+                        to_intersection=edge_cfg.to_intersection,
+                        density_score=approach.density_score,
+                        congestion_level=approach.congestion_level,
+                        effective_speed_mps=round(effective_speed, 2),
+                        travel_time_sec=round(edge_cfg.length_m / effective_speed, 2),
+                        blocked=edge_weight.blocked,
+                    )
 
             if state.approaches:
                 avg_density = sum(a.density_score for a in state.approaches.values()) / len(state.approaches)
+                total_vehicles = sum(a.total_vehicles for a in state.approaches.values())
             else:
                 avg_density = 0.0
+                total_vehicles = len(payload.detections)
 
             state.avg_density = round(avg_density, 3)
             state.congestion_level = density_to_congestion_level(state.avg_density)
-            if recommendation is not None:
-                state.latest_recommendation = recommendation
+            state.total_detected_vehicles = total_vehicles
+            state.telemetry_source = source_kind
+            state.last_source_id = payload.source_id
+            state.last_frame_id = payload.frame_id
+            state.last_telemetry_at = payload.timestamp
+            state.latest_detections = [d.model_copy(deep=True) for d in payload.detections]
+            state.latest_emergency_sightings = [
+                d.model_copy(deep=True) for d in payload.emergency_sightings
+            ]
+
+            mode_changed = False
+            if source_kind == "cv_live":
+                all_cv_live = all(s.telemetry_source == "cv_live" for s in self.intersections.values())
+                target_mode = DataSourceMode.CV_LIVE if all_cv_live else DataSourceMode.HYBRID
+                if self.mode == DataSourceMode.MOCK or (
+                    self.mode == DataSourceMode.HYBRID and target_mode == DataSourceMode.CV_LIVE
+                ):
+                    self.mode = target_mode
+                    mode_changed = True
+
+            computed_rec = recommendation
+            if signal_engine is not None:
+                is_adaptive = state.signal.control_mode == SignalControlMode.ADAPTIVE
+                computed_rec = signal_engine.recommend_from_approaches(
+                    intersection_id=payload.intersection_id,
+                    approaches=state.approaches.values(),
+                    applied=is_adaptive,
+                )
+
+            if computed_rec is not None:
+                state.latest_recommendation = computed_rec
                 state.signal.recommended_phases = [
                     PhaseTiming(
                         phase_id="NS",
                         green_directions=[Direction.N, Direction.S],
-                        recommended_green_sec=recommendation.recommended_ns_green_sec,
+                        recommended_green_sec=computed_rec.recommended_ns_green_sec,
                     ),
                     PhaseTiming(
                         phase_id="EW",
                         green_directions=[Direction.E, Direction.W],
-                        recommended_green_sec=recommendation.recommended_ew_green_sec,
+                        recommended_green_sec=computed_rec.recommended_ew_green_sec,
                     ),
                 ]
                 state.signal.updated_at = _utc_now()
-            return state.model_copy(deep=True)
+
+            return (
+                state.model_copy(deep=True),
+                computed_rec.model_copy(deep=True) if computed_rec is not None else None,
+                mode_changed,
+            )
 
     async def upsert_emergency(
         self,

@@ -1,7 +1,10 @@
 """Adaptive signal timing recommendation calculator."""
 
+from collections.abc import Iterable
+
 from traffic_contracts import (
     AdaptiveTimingRecommendation,
+    ApproachDensity,
     Direction,
     TrafficDensity,
 )
@@ -25,12 +28,17 @@ class AdaptiveSignalEngine:
             cycle_sec - 2 * clearance_per_phase_sec,
         )
 
-    def recommend(self, telemetry: TrafficDensity) -> AdaptiveTimingRecommendation:
-        """Compute adaptive NS vs. EW green seconds for a single telemetry frame."""
+    def recommend_from_approaches(
+        self,
+        intersection_id: str,
+        approaches: Iterable[ApproachDensity],
+        applied: bool = True,
+    ) -> AdaptiveTimingRecommendation:
+        """Compute adaptive NS vs. EW green seconds across merged intersection approaches."""
         ns_demand = 0.0
         ew_demand = 0.0
 
-        for approach in telemetry.approaches:
+        for approach in approaches:
             if approach.direction in (Direction.N, Direction.S):
                 ns_demand = max(ns_demand, approach.pcu_load)
             elif approach.direction in (Direction.E, Direction.W):
@@ -54,11 +62,19 @@ class AdaptiveSignalEngine:
         est_wait_reduction = round(min(45.0, imbalance * 35.0), 1)
 
         return AdaptiveTimingRecommendation(
-            intersection_id=telemetry.intersection_id,
+            intersection_id=intersection_id,
             ns_demand_pcu=round(ns_demand, 2),
             ew_demand_pcu=round(ew_demand, 2),
             recommended_ns_green_sec=ns_green,
             recommended_ew_green_sec=ew_green,
             estimated_wait_reduction_pct=est_wait_reduction,
-            applied=True,
+            applied=applied,
+        )
+
+    def recommend(self, telemetry: TrafficDensity, applied: bool = True) -> AdaptiveTimingRecommendation:
+        """Compute adaptive NS vs. EW green seconds for a single telemetry frame."""
+        return self.recommend_from_approaches(
+            intersection_id=telemetry.intersection_id,
+            approaches=telemetry.approaches,
+            applied=applied,
         )

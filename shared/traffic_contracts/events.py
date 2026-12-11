@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 from .emergency import EdgeWeight, EmergencyAlert, EmergencyRoute, V2VMessage
 from .enums import CongestionLevel, DataSourceMode, Direction, WsEventType
 from .signal import AdaptiveTimingRecommendation, SignalTiming
-from .telemetry import ApproachDensity
+from .telemetry import ApproachDensity, VehicleDetection
 from .topology import CityTopology, IntersectionConfig
 
 
@@ -35,6 +35,13 @@ class IntersectionLiveState(BaseModel):
     congestion_level: CongestionLevel = CongestionLevel.LOW
     signal: SignalTiming
     latest_recommendation: AdaptiveTimingRecommendation | None = None
+    telemetry_source: str = "none"
+    last_source_id: str | None = None
+    last_frame_id: int | None = None
+    last_telemetry_at: datetime | None = None
+    total_detected_vehicles: int = Field(default=0, ge=0)
+    latest_detections: list[VehicleDetection] = Field(default_factory=list)
+    latest_emergency_sightings: list[VehicleDetection] = Field(default_factory=list)
 
 
 class DashboardSnapshot(BaseModel):
