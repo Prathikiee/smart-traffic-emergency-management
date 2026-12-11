@@ -1745,6 +1745,7 @@ class TrafficStateStore:
             else:
                 origin_changed = False
 
+            auto_resolved_dest = False
             if destination_node is not None and graph_router is not None:
                 resolved_dest, _ = graph_router.resolve_location(destination_node)
                 if resolved_dest is None:
@@ -1753,6 +1754,24 @@ class TrafficStateStore:
                 alert.destination_node = resolved_dest
             else:
                 dest_changed = False
+                if (
+                    (not alert.destination_node or alert.destination_node == "PENDING")
+                    and graph_router is not None
+                ):
+                    origin_ref = (
+                        alert.origin_node
+                        if alert.origin_node and alert.origin_node != "PENDING"
+                        else alert.intersection_id
+                    )
+                    if origin_ref:
+                        default_dest = graph_router.resolve_default_destination(
+                            origin_ref,
+                            edge_weights=self.edge_weights,
+                        )
+                        if default_dest is not None:
+                            alert.destination_node = default_dest
+                            dest_changed = True
+                            auto_resolved_dest = True
 
             if speed_mps is not None:
                 alert.speed_mps = speed_mps
@@ -1794,9 +1813,10 @@ class TrafficStateStore:
                 else:
                     route = None
 
+            preempt_route = None if auto_resolved_dest else route
             preempted_ids, _, preemption_results = self._apply_corridor_preemption_locked(
                 alert=alert,
-                route=route,
+                route=preempt_route,
                 signal_engine=signal_engine,
             )
             preempted_signals: list[SignalTiming] = []

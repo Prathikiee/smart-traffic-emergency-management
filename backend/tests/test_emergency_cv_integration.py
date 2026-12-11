@@ -304,6 +304,10 @@ def test_emergency_lifecycle_detected_active_resolved_and_ws_broadcast() -> None
             assert ws_active_sig["payload"]["signal"]["control_mode"] == "preempted"
             assert ws_active_sig["payload"]["signal"]["target_approach_id"] == "INT-02_S"
 
+            ws_active_route = ws.receive_json()
+            assert ws_active_route["event"] == "ROUTE_UPDATE"
+            assert ws_active_route["payload"]["node_sequence"][0] == "INT-02"
+
             ws_active_v2v = ws.receive_json()
             assert ws_active_v2v["event"] == "V2V_NOTIFICATION"
             active_alerts = ws_active_v2v["payload"]["alerts"]

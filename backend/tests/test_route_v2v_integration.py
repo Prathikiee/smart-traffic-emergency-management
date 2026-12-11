@@ -274,3 +274,141 @@ def test_activation_dedup_resolution_cancellation_and_unreachable_api_handling()
         assert r_dup_clear.status_code == 200
         assert r_dup_clear.json()["cancelled_v2v_messages"] == []
         assert client.get("/api/v1/v2v/status").json()["total_v2v_alerts_sent"] == total_before_dup_clear
+
+
+def test_cv_activation_without_destination_automates_route_v2v_and_multi_emergency_isolation() -> None:
+    app = create_app()
+    det_1 = VehicleDetection(
+        track_id=101,
+        vehicle_class=VehicleClass.AMBULANCE,
+        confidence=0.94,
+        approach_id="INT-04_E",
+        is_emergency=True,
+    )
+    det_2 = VehicleDetection(
+        track_id=202,
+        vehicle_class=VehicleClass.AMBULANCE,
+        confidence=0.91,
+        approach_id="INT-01_E",
+        is_emergency=True,
+    )
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/dashboard") as ws:
+            ws.receive_json()  # STATE_SNAPSHOT
+
+            # 1. Ingest and activate CV sighting #1 WITHOUT destination_node
+            r_s1 = client.post(
+                "/api/v1/emergency/sightings",
+                json={
+                    "source_id": "cam-int04",
+                    "intersection_id": "INT-04",
+                    "frame_id": 10,
+                    "sightings": [det_1.model_dump(mode="json")],
+                },
+            )
+            assert r_s1.status_code == 200
+            a1_id = r_s1.json()["created_alerts"][0]["alert_id"]
+            v1_id = r_s1.json()["created_alerts"][0]["vehicle_id"]
+            assert ws.receive_json()["event"] == "EMERGENCY_ALERT"
+
+            r_act1 = client.post(
+                f"/api/v1/emergency/{a1_id}/activate",
+                json={"reason": "cv_ambulance_confirmed"},
+            )
+            assert r_act1.status_code == 200
+            act1 = r_act1.json()
+            assert act1["status"] == "en_route"
+            assert act1["destination_node"] in ("INT-03", "INT-06")
+
+            # WebSocket receives EMERGENCY_ALERT, SIGNAL_UPDATE, ROUTE_UPDATE, V2V_NOTIFICATION
+            events = [ws.receive_json()["event"] for _ in range(4)]
+            assert events == [
+                "EMERGENCY_ALERT",
+                "SIGNAL_UPDATE",
+                "ROUTE_UPDATE",
+                "V2V_NOTIFICATION",
+            ]
+
+            route1_info = client.get(f"/api/v1/emergency/{a1_id}/route").json()
+            assert route1_info["reachable"] is True
+            route1 = route1_info["route"]
+            assert route1["route_id"]
+            assert route1["node_sequence"][0] == "INT-04"
+            assert route1["node_sequence"][-1] == act1["destination_node"]
+            assert len(route1["edge_sequence"]) >= 1
+            assert route1["estimated_travel_time_sec"] > 0
+
+            v2v_1 = client.get("/api/v1/v2v/alerts", params={"active_only": True}).json()
+            assert len(v2v_1) >= 1
+            assert all(m["simulated"] is True for m in v2v_1)
+
+            # Duplicate activation suppresses duplicate route/V2V broadcasts
+            sent_before_dup = client.get("/api/v1/v2v/status").json()["total_v2v_alerts_sent"]
+            r_act1_dup = client.post(
+                f"/api/v1/emergency/{a1_id}/activate",
+                json={"reason": "cv_ambulance_confirmed"},
+            )
+            assert r_act1_dup.status_code == 200
+            assert client.get("/api/v1/v2v/status").json()["total_v2v_alerts_sent"] == sent_before_dup
+
+            # 2. Ingest and activate CV sighting #2 concurrently
+            r_s2 = client.post(
+                "/api/v1/emergency/sightings",
+                json={
+                    "source_id": "cam-int01",
+                    "intersection_id": "INT-01",
+                    "frame_id": 20,
+                    "sightings": [det_2.model_dump(mode="json")],
+                },
+            )
+            a2_id = r_s2.json()["created_alerts"][0]["alert_id"]
+            v2_id = r_s2.json()["created_alerts"][0]["vehicle_id"]
+            r_act2 = client.post(f"/api/v1/emergency/{a2_id}/activate")
+            assert r_act2.status_code == 200
+
+            # 3. Resolve emergency #1 -> clears only v1 route & v1 V2V, preserving v2
+            r_res1 = client.post(f"/api/v1/emergency/{a1_id}/resolve")
+            assert r_res1.status_code == 200
+            assert len(r_res1.json()["cancelled_v2v_messages"]) == 1
+
+            assert client.get(f"/api/v1/emergency/{v1_id}/route").status_code == 404
+            route2_still_active = client.get(f"/api/v1/emergency/{v2_id}/route").json()
+            assert route2_still_active["reachable"] is True
+
+            active_v2v = client.get("/api/v1/v2v/alerts", params={"active_only": True}).json()
+            assert len(active_v2v) >= 1
+            assert all(m["sender_vehicle_id"] == v2_id for m in active_v2v)
+
+
+def test_cv_activation_handles_unreachable_hospitals_honestly() -> None:
+    app = create_app()
+    det = VehicleDetection(
+        track_id=303,
+        vehicle_class=VehicleClass.AMBULANCE,
+        confidence=0.93,
+        approach_id="INT-04_E",
+        is_emergency=True,
+    )
+    with TestClient(app) as client:
+        # Block all incoming edges to both hospital intersections (INT-03 and INT-06)
+        for eid in ("EDGE_02_03", "EDGE_06_03", "EDGE_03_06", "EDGE_05_06"):
+            client.patch(f"/api/v1/network/edges/{eid}", json={"blocked": True})
+
+        r_s = client.post(
+            "/api/v1/emergency/sightings",
+            json={
+                "source_id": "cam-int04",
+                "intersection_id": "INT-04",
+                "frame_id": 30,
+                "sightings": [det.model_dump(mode="json")],
+            },
+        )
+        alert_id = r_s.json()["created_alerts"][0]["alert_id"]
+        r_act = client.post(f"/api/v1/emergency/{alert_id}/activate")
+        assert r_act.status_code == 200
+
+        route_status = client.get(f"/api/v1/emergency/{alert_id}/route").json()
+        assert route_status["reachable"] is False
+        assert route_status["reason"] == "unreachable_destination"
+        assert route_status["route"] is None

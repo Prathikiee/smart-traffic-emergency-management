@@ -132,6 +132,47 @@ class DynamicGraphRouter:
             return edge.to_intersection, None
         return None, None
 
+    def resolve_default_destination(
+        self,
+        origin_node: str,
+        *,
+        edge_weights: dict[str, EdgeWeight] | None = None,
+        closed_edges: set[str] | frozenset[str] | None = None,
+    ) -> str | None:
+        """Resolve a canonical hospital destination node for ``origin_node``."""
+        resolved_origin, _ = self.resolve_location(origin_node)
+        if resolved_origin is None:
+            return None
+
+        hospital_nodes = [
+            item.intersection_id
+            for item in self.topology.intersections
+            if "hospital" in item.name.lower()
+        ]
+        if not hospital_nodes:
+            return None
+
+        candidates = [n for n in hospital_nodes if n != resolved_origin] or hospital_nodes
+        best_dest: str | None = None
+        best_cost = float("inf")
+        for dest in candidates:
+            plan = self.plan_route(
+                vehicle_id="DEFAULT-PROBE",
+                origin_node=resolved_origin,
+                destination_node=dest,
+                edge_weights=edge_weights,
+                closed_edges=closed_edges,
+            )
+            if (
+                plan.reachable
+                and plan.total_cost_sec is not None
+                and plan.total_cost_sec < best_cost
+            ):
+                best_cost = plan.total_cost_sec
+                best_dest = dest
+
+        return best_dest or candidates[0]
+
     def _edge_traversal_cost(
         self,
         edge: RoadEdgeConfig,
