@@ -17,7 +17,8 @@ export type V2VAction =
   | "yield_right"
   | "clear_center_lane"
   | "hold_before_intersection"
-  | "corridor_clearing";
+  | "corridor_clearing"
+  | "corridor_cleared";
 export type AlertSeverity = "info" | "warning" | "critical";
 export type DataSourceMode = "mock" | "cv_live" | "sumo" | "hybrid";
 
@@ -134,18 +135,30 @@ export interface EmergencyRoute {
   baseline_travel_time_sec: number;
   time_saved_sec: number;
   upcoming_intersections: CorridorIntersectionETA[];
+  origin_node?: string | null;
+  destination_node?: string | null;
+  total_cost_sec?: number | null;
+  avoided_blocked_edges?: string[];
+  recalculation_reason?: string | null;
+  recalculation_count?: number;
   computed_at: string;
 }
 
 export interface V2VMessage {
   message_id: string;
+  alert_id?: string | null;
+  emergency_id?: string | null;
   sender_vehicle_id: string;
   target_edge_ids: string[];
+  target_intersection_ids?: string[];
   target_vehicle_ids: string[];
   broadcast_center: GeoPoint;
   radius_m: number;
   action: V2VAction;
   severity: AlertSeverity;
+  message_type?: string;
+  status?: string;
+  simulated?: boolean;
   message: string;
   eta_sec?: number | null;
   timestamp: string;

@@ -17,6 +17,7 @@ from traffic_contracts import (
     DataSourceMode,
     Direction,
     EdgeWeight,
+    EdgeWeightUpdateRequest,
     EmergencyAlert,
     EmergencyPriorityRequest,
     EmergencyRoute,
@@ -31,6 +32,7 @@ from traffic_contracts import (
     SignalTiming,
     SystemMetrics,
     TrafficDensity,
+    V2VAction,
     V2VMessage,
     VehicleDetection,
 )
@@ -43,7 +45,12 @@ from ..services.signal_engine import (
 )
 
 if TYPE_CHECKING:
-    from ..services.emergency_manager import EmergencyDetector
+    from ..services.emergency_manager import (
+        DynamicGraphRouter,
+        EmergencyDetector,
+        RoutePlanResult,
+        V2VEngine,
+    )
     from ..services.signal_engine import AdaptiveSignalEngine
 
 
@@ -98,9 +105,11 @@ class TrafficStateStore:
         }
         self.active_emergencies: dict[str, EmergencyAlert] = {}
         self.active_routes: dict[str, EmergencyRoute] = {}
+        self.route_status: dict[str, dict] = {}
         self.resolved_emergencies: deque[EmergencyAlert] = deque(maxlen=50)
         self._emergency_dedup_index: dict[str, str] = {}
         self._untracked_last_seen: dict[str, tuple[str, datetime]] = {}
+        self._active_v2v_by_vehicle: dict[str, list[V2VMessage]] = {}
         self.recent_v2v_messages: deque[V2VMessage] = deque(maxlen=100)
 
         self._initialize_from_topology()
@@ -638,9 +647,12 @@ class TrafficStateStore:
         vehicle_id: str,
         reason: str,
         signal_engine: "AdaptiveSignalEngine | None" = None,
+        target_intersections: set[str] | None = None,
     ) -> list[str]:
         released: list[str] = []
         for int_id, state in self.intersections.items():
+            if target_intersections is not None and int_id not in target_intersections:
+                continue
             runtime = self._signal_runtime[int_id]
             runtime.queued_candidates = [
                 q for q in runtime.queued_candidates if q.vehicle_id != vehicle_id
@@ -1054,49 +1066,760 @@ class TrafficStateStore:
                 "active_emergency_ids": list(self.active_emergencies.keys()),
             }
 
-    async def activate_emergency(
+    def _collect_simulated_vehicles_locked(
+        self,
+        edge_ids: tuple[str, ...] | list[str],
+    ) -> dict[str, list[str]]:
+        """Gather simulated non-emergency vehicle identifiers per edge from latest CV tracks."""
+        edge_set = set(edge_ids)
+        if not edge_set:
+            return {}
+        by_edge: dict[str, list[str]] = {}
+        for int_id, state in self.intersections.items():
+            approach_to_edge = {
+                cfg.approach_id: cfg.incoming_edge_id
+                for cfg in state.config.approaches
+                if cfg.incoming_edge_id in edge_set
+            }
+            if not approach_to_edge:
+                continue
+            for det in state.latest_detections:
+                if det.is_emergency:
+                    continue
+                edge_id = approach_to_edge.get(det.approach_id)
+                if edge_id is None:
+                    continue
+                if det.track_id is not None:
+                    sim_id = f"SIM-{int_id}-T{det.track_id}"
+                else:
+                    sim_id = f"SIM-{int_id}-{det.vehicle_class.value}"
+                entries = by_edge.setdefault(edge_id, [])
+                if sim_id not in entries:
+                    entries.append(sim_id)
+        return by_edge
+
+    def _record_v2v_messages_locked(
+        self,
+        vehicle_id: str,
+        messages: list[V2VMessage],
+    ) -> None:
+        if not messages:
+            return
+        for msg in messages:
+            if msg.message_type == "cancellation" or msg.action == V2VAction.CORRIDOR_CLEARED:
+                prior_active = self._active_v2v_by_vehicle.pop(vehicle_id, [])
+                for item in prior_active:
+                    item.status = "cancelled"
+                for recent in self.recent_v2v_messages:
+                    if recent.sender_vehicle_id == vehicle_id and recent.status == "active":
+                        recent.status = "cancelled"
+            else:
+                self._active_v2v_by_vehicle.setdefault(vehicle_id, []).append(msg)
+            self.recent_v2v_messages.appendleft(msg)
+        self.total_v2v_alerts_sent += len(messages)
+
+    def _generate_and_store_v2v_locked(
+        self,
+        alert: EmergencyAlert,
+        route: EmergencyRoute | None,
+        v2v_engine: "V2VEngine | None",
+        *,
+        force: bool = False,
+    ) -> list[V2VMessage]:
+        if v2v_engine is None:
+            return []
+        targets = v2v_engine.identify_affected_targets(alert, route=route)
+        sim_vehicles = self._collect_simulated_vehicles_locked(targets.warning_edges)
+        msgs = v2v_engine.generate_alerts(
+            alert=alert,
+            route=route,
+            simulated_vehicles_by_edge=sim_vehicles,
+            force=force,
+        )
+        self._record_v2v_messages_locked(alert.vehicle_id, msgs)
+        return [m.model_copy(deep=True) for m in msgs]
+
+    def _cancel_v2v_for_vehicle_locked(
+        self,
+        alert: EmergencyAlert,
+        *,
+        prior_route: EmergencyRoute | None,
+        v2v_engine: "V2VEngine | None",
+    ) -> list[V2VMessage]:
+        prior_active = self._active_v2v_by_vehicle.get(alert.vehicle_id, [])
+        had_active = len(prior_active) > 0
+        for item in prior_active:
+            item.status = "cancelled"
+        for recent in self.recent_v2v_messages:
+            if recent.sender_vehicle_id == alert.vehicle_id and recent.status == "active":
+                recent.status = "cancelled"
+
+        if v2v_engine is None:
+            self._active_v2v_by_vehicle.pop(alert.vehicle_id, None)
+            return []
+
+        cancellation_msgs = v2v_engine.generate_cancellation_alerts(
+            alert=alert,
+            route=prior_route,
+            force=had_active,
+        )
+        if cancellation_msgs:
+            self._record_v2v_messages_locked(alert.vehicle_id, cancellation_msgs)
+        else:
+            self._active_v2v_by_vehicle.pop(alert.vehicle_id, None)
+        return [m.model_copy(deep=True) for m in cancellation_msgs]
+
+    def _apply_corridor_preemption_locked(
+        self,
+        *,
+        alert: EmergencyAlert,
+        route: EmergencyRoute | None,
+        signal_engine: "AdaptiveSignalEngine | None",
+        previous_route: EmergencyRoute | None = None,
+    ) -> tuple[list[str], list[str], list[dict]]:
+        preempted_ids: list[str] = []
+        released_ids: list[str] = []
+        preemption_results: list[dict] = []
+        if signal_engine is None or alert.status not in (
+            EmergencyStatus.DISPATCHED,
+            EmergencyStatus.EN_ROUTE,
+        ):
+            return preempted_ids, released_ids, preemption_results
+
+        if route is not None:
+            new_junction_ids = {
+                j.intersection_id for j in route.upcoming_intersections if j.preemption_required
+            }
+            if previous_route is not None:
+                abandoned = {
+                    j.intersection_id
+                    for j in previous_route.upcoming_intersections
+                    if j.preemption_required
+                } - new_junction_ids
+                if alert.intersection_id:
+                    abandoned.discard(alert.intersection_id)
+                if abandoned:
+                    released_ids.extend(
+                        self._release_preemptions_locked(
+                            alert.vehicle_id,
+                            reason=f"rerouted_corridor_released:{alert.vehicle_id}",
+                            signal_engine=signal_engine,
+                            target_intersections=abandoned,
+                        )
+                    )
+
+            for junction in route.upcoming_intersections:
+                if not junction.preemption_required:
+                    continue
+                int_state = self.intersections.get(junction.intersection_id)
+                if int_state is None:
+                    continue
+                matched_app = next(
+                    (
+                        a.approach_id
+                        for a in int_state.config.approaches
+                        if a.direction == junction.approach_direction
+                    ),
+                    None,
+                )
+                res = self._request_preemption_locked(
+                    intersection_id=junction.intersection_id,
+                    approach_id=matched_app,
+                    vehicle_id=alert.vehicle_id,
+                    alert_id=alert.alert_id,
+                    priority_level=alert.priority_level,
+                    confidence=alert.confidence or 1.0,
+                    reason=f"corridor_preemption:{alert.vehicle_id}",
+                    signal_engine=signal_engine,
+                    requested_at=alert.timestamp,
+                )
+                preemption_results.append(res)
+                if res.get("signal_changed"):
+                    preempted_ids.append(junction.intersection_id)
+            return preempted_ids, released_ids, preemption_results
+
+        target_int = alert.intersection_id or alert.origin_node
+        if target_int and alert.approach_id:
+            res = self._request_preemption_locked(
+                intersection_id=target_int,
+                approach_id=alert.approach_id,
+                vehicle_id=alert.vehicle_id,
+                alert_id=alert.alert_id,
+                priority_level=alert.priority_level,
+                confidence=alert.confidence or 1.0,
+                reason=f"emergency_en_route:{alert.vehicle_id}",
+                signal_engine=signal_engine,
+                requested_at=alert.timestamp,
+            )
+            preemption_results.append(res)
+            if res.get("signal_changed"):
+                preempted_ids.append(target_int)
+        return preempted_ids, released_ids, preemption_results
+
+    def _plan_and_store_route_locked(
+        self,
+        *,
+        alert: EmergencyAlert,
+        graph_router: "DynamicGraphRouter",
+        origin_node: str | None = None,
+        destination_node: str | None = None,
+        speed_mps: float | None = None,
+        recalculation_reason: str | None = None,
+        recalculation_count: int = 0,
+    ) -> "RoutePlanResult":
+        origin_loc = (
+            origin_node
+            or alert.approach_id
+            or alert.intersection_id
+            or alert.origin_node
+        )
+        dest_loc = destination_node or alert.destination_node
+        effective_speed = speed_mps if speed_mps is not None else (alert.speed_mps or 16.0)
+        plan = graph_router.plan_route(
+            vehicle_id=alert.vehicle_id,
+            origin_node=origin_loc,
+            destination_node=dest_loc,
+            edge_weights=self.edge_weights,
+            speed_mps=effective_speed,
+            origin_approach_id=alert.approach_id if origin_node is None else None,
+            recalculation_reason=recalculation_reason,
+            recalculation_count=recalculation_count,
+        )
+        if plan.reachable and plan.route is not None:
+            self.active_routes[alert.vehicle_id] = plan.route
+            self.route_status[alert.vehicle_id] = {
+                "reachable": True,
+                "reason": recalculation_reason or "route_computed",
+                "detail": None,
+                "origin_node": plan.resolved_origin_node,
+                "destination_node": plan.resolved_destination_node,
+                "total_cost_sec": plan.total_cost_sec,
+                "avoided_blocked_edges": list(plan.avoided_blocked_edges),
+                "updated_at": plan.route.computed_at.isoformat(),
+            }
+        else:
+            self.active_routes.pop(alert.vehicle_id, None)
+            self.route_status[alert.vehicle_id] = {
+                "reachable": False,
+                "reason": plan.reason,
+                "detail": plan.detail,
+                "origin_node": plan.resolved_origin_node,
+                "destination_node": plan.resolved_destination_node,
+                "total_cost_sec": None,
+                "avoided_blocked_edges": list(plan.avoided_blocked_edges),
+                "updated_at": _utc_now().isoformat(),
+            }
+        return plan
+
+    async def update_edge_weight(
+        self,
+        edge_id: str,
+        update: EdgeWeightUpdateRequest,
+    ) -> EdgeWeight:
+        """Apply congestion or closure updates to an edge weight in simulation."""
+        async with self._lock:
+            current = self.edge_weights.get(edge_id)
+            edge_cfg = self._edge_configs.get(edge_id)
+            if current is None or edge_cfg is None:
+                raise KeyError(f"Unknown edge_id: {edge_id}")
+
+            density = (
+                update.density_score
+                if update.density_score is not None
+                else current.density_score
+            )
+            if update.effective_speed_mps is not None:
+                eff_speed = update.effective_speed_mps
+            elif update.density_score is not None:
+                eff_speed = max(2.0, edge_cfg.speed_limit_mps * (1.0 - 0.75 * density))
+            else:
+                eff_speed = current.effective_speed_mps
+
+            new_weight = EdgeWeight(
+                edge_id=edge_cfg.edge_id,
+                from_intersection=edge_cfg.from_intersection,
+                to_intersection=edge_cfg.to_intersection,
+                density_score=density,
+                congestion_level=density_to_congestion_level(density),
+                effective_speed_mps=round(eff_speed, 2),
+                travel_time_sec=round(edge_cfg.length_m / eff_speed, 2),
+                blocked=current.blocked if update.blocked is None else update.blocked,
+            )
+            self.edge_weights[edge_id] = new_weight
+            return new_weight.model_copy(deep=True)
+
+    async def dispatch_emergency_with_guidance(
+        self,
+        alert: EmergencyAlert,
+        *,
+        signal_engine: "AdaptiveSignalEngine | None" = None,
+        graph_router: "DynamicGraphRouter | None" = None,
+        v2v_engine: "V2VEngine | None" = None,
+    ) -> dict:
+        """Register an emergency dispatch, plan its initial route, generate V2V, and preempt corridor."""
+        async with self._lock:
+            stored_alert = alert.model_copy(deep=True)
+            self.active_emergencies[stored_alert.vehicle_id] = stored_alert
+
+            plan_result: RoutePlanResult | None = None
+            route: EmergencyRoute | None = None
+            if graph_router is not None and stored_alert.destination_node != "PENDING":
+                plan_result = self._plan_and_store_route_locked(
+                    alert=stored_alert,
+                    graph_router=graph_router,
+                    origin_node=stored_alert.origin_node,
+                    destination_node=stored_alert.destination_node,
+                    speed_mps=stored_alert.speed_mps,
+                    recalculation_reason="initial_dispatch",
+                    recalculation_count=0,
+                )
+                route = plan_result.route.model_copy(deep=True) if plan_result.route else None
+
+            preempted_ids, released_ids, preemption_results = (
+                self._apply_corridor_preemption_locked(
+                    alert=stored_alert,
+                    route=route,
+                    signal_engine=signal_engine,
+                )
+            )
+            v2v_messages = self._generate_and_store_v2v_locked(
+                stored_alert,
+                route,
+                v2v_engine,
+            )
+            return {
+                "alert": stored_alert.model_copy(deep=True),
+                "route": route,
+                "plan_result": plan_result,
+                "v2v_messages": v2v_messages,
+                "preempted_intersections": preempted_ids,
+                "released_intersections": released_ids,
+                "preemption_results": preemption_results,
+            }
+
+    async def compute_and_apply_route(
         self,
         identifier: str,
-        reason: str | None = None,
+        *,
+        graph_router: "DynamicGraphRouter",
+        v2v_engine: "V2VEngine | None" = None,
         signal_engine: "AdaptiveSignalEngine | None" = None,
+        origin_node: str | None = None,
+        destination_node: str | None = None,
+        speed_mps: float | None = None,
+        force: bool = False,
+        reason: str | None = None,
     ) -> dict | None:
-        """Transition an active emergency to ``active`` (en_route) and request signal priority."""
+        """Compute or refresh congestion-aware route guidance for an active emergency."""
+        async with self._lock:
+            vid = self._find_active_vehicle_id(identifier)
+            if vid is None:
+                return None
+
+            alert = self.active_emergencies[vid]
+            if origin_node is not None:
+                resolved_origin, resolved_app = graph_router.resolve_location(origin_node)
+                if resolved_origin is None:
+                    return {
+                        "found": True,
+                        "reachable": False,
+                        "reason": "invalid_origin",
+                        "detail": f"Origin location '{origin_node}' is invalid.",
+                        "alert": alert.model_copy(deep=True),
+                        "route": None,
+                        "route_changed": False,
+                        "v2v_messages": [],
+                        "changed_intersections": [],
+                    }
+                alert.intersection_id = resolved_origin
+                alert.origin_node = resolved_origin
+                if resolved_app is not None:
+                    alert.approach_id = resolved_app
+
+            if destination_node is not None:
+                resolved_dest, _ = graph_router.resolve_location(destination_node)
+                if resolved_dest is None:
+                    return {
+                        "found": True,
+                        "reachable": False,
+                        "reason": "invalid_destination",
+                        "detail": f"Destination location '{destination_node}' is invalid.",
+                        "alert": alert.model_copy(deep=True),
+                        "route": None,
+                        "route_changed": False,
+                        "v2v_messages": [],
+                        "changed_intersections": [],
+                    }
+                destination_changed = resolved_dest != alert.destination_node
+                alert.destination_node = resolved_dest
+            else:
+                destination_changed = False
+
+            if speed_mps is not None:
+                alert.speed_mps = speed_mps
+
+            existing_route = self.active_routes.get(vid)
+            eff_origin = alert.approach_id or alert.intersection_id or alert.origin_node
+            eff_dest = alert.destination_node
+
+            if (
+                existing_route is not None
+                and not force
+                and not destination_changed
+                and origin_node is None
+                and eff_dest != "PENDING"
+            ):
+                decision = graph_router.should_recalculate(
+                    existing_route,
+                    origin_node=eff_origin,
+                    destination_node=eff_dest,
+                    edge_weights=self.edge_weights,
+                    speed_mps=alert.speed_mps or 16.0,
+                    origin_approach_id=alert.approach_id,
+                )
+                if not decision.should_recalculate:
+                    return {
+                        "found": True,
+                        "reachable": True,
+                        "reason": decision.reason,
+                        "detail": None,
+                        "alert": alert.model_copy(deep=True),
+                        "route": existing_route.model_copy(deep=True),
+                        "route_changed": False,
+                        "v2v_messages": [],
+                        "changed_intersections": [],
+                    }
+
+            recalc_count = (existing_route.recalculation_count + 1) if existing_route else 0
+            recalc_reason = reason or ("rerouted" if existing_route else "initial_route")
+            plan = self._plan_and_store_route_locked(
+                alert=alert,
+                graph_router=graph_router,
+                origin_node=eff_origin,
+                destination_node=eff_dest,
+                speed_mps=alert.speed_mps,
+                recalculation_reason=recalc_reason,
+                recalculation_count=recalc_count,
+            )
+            if not plan.reachable or plan.route is None:
+                released_ids: list[str] = []
+                if existing_route is not None and signal_engine is not None:
+                    abandoned = {
+                        j.intersection_id
+                        for j in existing_route.upcoming_intersections
+                        if j.preemption_required
+                    }
+                    if alert.intersection_id:
+                        abandoned.discard(alert.intersection_id)
+                    if abandoned:
+                        released_ids = self._release_preemptions_locked(
+                            vid,
+                            reason=f"route_unreachable:{vid}",
+                            signal_engine=signal_engine,
+                            target_intersections=abandoned,
+                        )
+                return {
+                    "found": True,
+                    "reachable": False,
+                    "reason": plan.reason,
+                    "detail": plan.detail,
+                    "alert": alert.model_copy(deep=True),
+                    "route": None,
+                    "route_changed": existing_route is not None,
+                    "v2v_messages": [],
+                    "changed_intersections": released_ids,
+                }
+
+            preempted_ids, released_ids, _ = self._apply_corridor_preemption_locked(
+                alert=alert,
+                route=plan.route,
+                signal_engine=signal_engine,
+                previous_route=existing_route,
+            )
+            v2v_messages = self._generate_and_store_v2v_locked(
+                alert,
+                plan.route,
+                v2v_engine,
+            )
+            changed_ints = list(dict.fromkeys([*preempted_ids, *released_ids]))
+            return {
+                "found": True,
+                "reachable": True,
+                "reason": plan.route.recalculation_reason,
+                "detail": None,
+                "alert": alert.model_copy(deep=True),
+                "route": plan.route.model_copy(deep=True),
+                "route_changed": True,
+                "v2v_messages": v2v_messages,
+                "changed_intersections": changed_ints,
+            }
+
+    async def recalculate_active_routes(
+        self,
+        *,
+        graph_router: "DynamicGraphRouter",
+        v2v_engine: "V2VEngine | None" = None,
+        signal_engine: "AdaptiveSignalEngine | None" = None,
+        reason: str = "congestion_update",
+    ) -> dict:
+        """Re-evaluate active routed emergencies after meaningful congestion or blockage changes."""
+        async with self._lock:
+            updated_routes: list[EmergencyRoute] = []
+            v2v_messages: list[V2VMessage] = []
+            changed_intersections: list[str] = []
+            unreachable_alerts: list[dict] = []
+
+            for vid, alert in list(self.active_emergencies.items()):
+                if alert.status not in (EmergencyStatus.DISPATCHED, EmergencyStatus.EN_ROUTE):
+                    continue
+                if not alert.destination_node or alert.destination_node == "PENDING":
+                    continue
+                current_route = self.active_routes.get(vid)
+                if current_route is None:
+                    continue
+
+                eff_origin = alert.approach_id or alert.intersection_id or alert.origin_node
+                decision = graph_router.should_recalculate(
+                    current_route,
+                    origin_node=eff_origin,
+                    destination_node=alert.destination_node,
+                    edge_weights=self.edge_weights,
+                    speed_mps=alert.speed_mps or 16.0,
+                    origin_approach_id=alert.approach_id,
+                )
+                if not decision.should_recalculate:
+                    continue
+
+                candidate = decision.candidate_result
+                if candidate is None or not candidate.reachable or candidate.route is None:
+                    self.active_routes.pop(vid, None)
+                    self.route_status[vid] = {
+                        "reachable": False,
+                        "reason": candidate.reason if candidate else "unreachable_destination",
+                        "detail": candidate.detail if candidate else None,
+                        "origin_node": eff_origin,
+                        "destination_node": alert.destination_node,
+                        "total_cost_sec": None,
+                        "avoided_blocked_edges": (
+                            list(candidate.avoided_blocked_edges) if candidate else []
+                        ),
+                        "updated_at": _utc_now().isoformat(),
+                    }
+                    unreachable_alerts.append(
+                        {"vehicle_id": vid, "alert_id": alert.alert_id, **self.route_status[vid]}
+                    )
+                    continue
+
+                new_route = candidate.route
+                new_route.recalculation_reason = f"{reason}:{decision.reason}"
+                self.active_routes[vid] = new_route
+                self.route_status[vid] = {
+                    "reachable": True,
+                    "reason": new_route.recalculation_reason,
+                    "detail": None,
+                    "origin_node": candidate.resolved_origin_node,
+                    "destination_node": candidate.resolved_destination_node,
+                    "total_cost_sec": candidate.total_cost_sec,
+                    "avoided_blocked_edges": list(candidate.avoided_blocked_edges),
+                    "updated_at": new_route.computed_at.isoformat(),
+                }
+                updated_routes.append(new_route.model_copy(deep=True))
+
+                preempted_ids, released_ids, _ = self._apply_corridor_preemption_locked(
+                    alert=alert,
+                    route=new_route,
+                    signal_engine=signal_engine,
+                    previous_route=current_route,
+                )
+                for cid in (*preempted_ids, *released_ids):
+                    if cid not in changed_intersections:
+                        changed_intersections.append(cid)
+
+                v2v_messages.extend(
+                    self._generate_and_store_v2v_locked(alert, new_route, v2v_engine)
+                )
+
+            return {
+                "updated_routes": updated_routes,
+                "v2v_messages": v2v_messages,
+                "changed_intersections": changed_intersections,
+                "unreachable_alerts": unreachable_alerts,
+            }
+
+    async def get_emergency_route_info(self, identifier: str) -> dict | None:
+        """Fetch current route and guidance metadata for an active emergency."""
         async with self._lock:
             vid = self._find_active_vehicle_id(identifier)
             if vid is None:
                 return None
             alert = self.active_emergencies[vid]
+            route = self.active_routes.get(vid)
+            status_info = self.route_status.get(vid, {})
+            return {
+                "vehicle_id": vid,
+                "alert_id": alert.alert_id,
+                "origin_node": alert.origin_node,
+                "destination_node": alert.destination_node,
+                "has_route": route is not None,
+                "reachable": status_info.get("reachable", route is not None),
+                "reason": status_info.get("reason"),
+                "detail": status_info.get("detail"),
+                "total_cost_sec": (
+                    route.total_cost_sec if route is not None else status_info.get("total_cost_sec")
+                ),
+                "avoided_blocked_edges": (
+                    list(route.avoided_blocked_edges)
+                    if route is not None
+                    else status_info.get("avoided_blocked_edges", [])
+                ),
+                "route": route.model_copy(deep=True) if route is not None else None,
+            }
+
+    async def get_v2v_status(self, limit: int = 50) -> dict:
+        """Return software-simulated V2V status summary, active instructions, and history."""
+        async with self._lock:
+            active_by_vehicle: dict[str, dict] = {}
+            active_instruction_count = 0
+            for vid, msgs in self._active_v2v_by_vehicle.items():
+                active_msgs = [m for m in msgs if m.status == "active"]
+                if not active_msgs:
+                    continue
+                active_instruction_count += len(active_msgs)
+                target_edges: list[str] = []
+                target_ints: list[str] = []
+                for msg in active_msgs:
+                    for eid in msg.target_edge_ids:
+                        if eid not in target_edges:
+                            target_edges.append(eid)
+                    for iid in msg.target_intersection_ids:
+                        if iid not in target_ints:
+                            target_ints.append(iid)
+                active_by_vehicle[vid] = {
+                    "vehicle_id": vid,
+                    "alert_id": active_msgs[-1].alert_id,
+                    "target_edge_ids": target_edges,
+                    "target_intersection_ids": target_ints,
+                    "messages": [m.model_copy(deep=True) for m in active_msgs],
+                }
+            return {
+                "simulation_only": True,
+                "hardware_radio": False,
+                "active_vehicle_count": len(active_by_vehicle),
+                "active_instruction_count": active_instruction_count,
+                "total_v2v_alerts_sent": self.total_v2v_alerts_sent,
+                "active_by_vehicle": active_by_vehicle,
+                "recent_messages": [
+                    m.model_copy(deep=True) for m in list(self.recent_v2v_messages)[:limit]
+                ],
+            }
+
+    async def activate_emergency(
+        self,
+        identifier: str,
+        reason: str | None = None,
+        signal_engine: "AdaptiveSignalEngine | None" = None,
+        graph_router: "DynamicGraphRouter | None" = None,
+        v2v_engine: "V2VEngine | None" = None,
+        origin_node: str | None = None,
+        destination_node: str | None = None,
+        speed_mps: float | None = None,
+    ) -> dict | None:
+        """Transition an emergency to ``active`` (en_route), initiate route & V2V, and request priority."""
+        async with self._lock:
+            vid = self._find_active_vehicle_id(identifier)
+            if vid is None:
+                return None
+            alert = self.active_emergencies[vid]
+
+            if origin_node is not None and graph_router is not None:
+                resolved_orig, resolved_app = graph_router.resolve_location(origin_node)
+                if resolved_orig is None:
+                    raise ValueError(f"Invalid origin_node '{origin_node}'")
+                origin_changed = resolved_orig != alert.origin_node or (
+                    resolved_app is not None and resolved_app != alert.approach_id
+                )
+                alert.origin_node = resolved_orig
+                alert.intersection_id = resolved_orig
+                if resolved_app is not None:
+                    alert.approach_id = resolved_app
+            else:
+                origin_changed = False
+
+            if destination_node is not None and graph_router is not None:
+                resolved_dest, _ = graph_router.resolve_location(destination_node)
+                if resolved_dest is None:
+                    raise ValueError(f"Invalid destination_node '{destination_node}'")
+                dest_changed = resolved_dest != alert.destination_node
+                alert.destination_node = resolved_dest
+            else:
+                dest_changed = False
+
+            if speed_mps is not None:
+                alert.speed_mps = speed_mps
+
+            already_active_unchanged = (
+                alert.status == EmergencyStatus.EN_ROUTE
+                and alert.lifecycle_state == "active"
+                and not origin_changed
+                and not dest_changed
+                and speed_mps is None
+            )
+
             alert.status = EmergencyStatus.EN_ROUTE
             alert.lifecycle_state = "active"
-            alert.timestamp = _utc_now()
+            if not already_active_unchanged:
+                alert.timestamp = _utc_now()
             if reason and alert.destination_node == "PENDING":
                 if reason not in alert.detected_by:
                     alert.detected_by = f"{alert.detected_by}:{reason}"
 
-            preemption_result: dict | None = None
-            preempted_signal: SignalTiming | None = None
-            target_intersection = alert.intersection_id or alert.origin_node
-            if signal_engine is not None and target_intersection:
-                preemption_result = self._request_preemption_locked(
-                    intersection_id=target_intersection,
-                    approach_id=alert.approach_id,
-                    vehicle_id=alert.vehicle_id,
-                    alert_id=alert.alert_id,
-                    priority_level=alert.priority_level,
-                    confidence=alert.confidence if alert.confidence is not None else 1.0,
-                    reason=reason or "emergency_activated",
-                    signal_engine=signal_engine,
-                    requested_at=alert.timestamp,
+            route: EmergencyRoute | None = self.active_routes.get(vid)
+            route_changed = False
+            plan_result: RoutePlanResult | None = None
+            if (
+                graph_router is not None
+                and alert.destination_node
+                and alert.destination_node != "PENDING"
+                and (route is None or dest_changed or origin_changed)
+            ):
+                plan_result = self._plan_and_store_route_locked(
+                    alert=alert,
+                    graph_router=graph_router,
+                    recalculation_reason="emergency_activated",
+                    recalculation_count=(route.recalculation_count + 1) if route else 0,
                 )
-                if preemption_result.get("signal_changed"):
-                    int_state = self.intersections.get(target_intersection)
-                    if int_state is not None:
-                        preempted_signal = int_state.signal.model_copy(deep=True)
+                if plan_result.reachable and plan_result.route is not None:
+                    route = plan_result.route.model_copy(deep=True)
+                    route_changed = True
+                else:
+                    route = None
+
+            preempted_ids, _, preemption_results = self._apply_corridor_preemption_locked(
+                alert=alert,
+                route=route,
+                signal_engine=signal_engine,
+            )
+            preempted_signals: list[SignalTiming] = []
+            for pid in preempted_ids:
+                int_state = self.intersections.get(pid)
+                if int_state is not None:
+                    preempted_signals.append(int_state.signal.model_copy(deep=True))
+
+            preempted_signal = preempted_signals[0] if preempted_signals else None
+            preemption_result = preemption_results[0] if preemption_results else None
+
+            v2v_messages = self._generate_and_store_v2v_locked(alert, route, v2v_engine)
 
             return {
                 "alert": alert.model_copy(deep=True),
+                "route": route.model_copy(deep=True) if route is not None else None,
+                "route_changed": route_changed,
+                "plan_result": plan_result,
+                "v2v_messages": v2v_messages,
                 "preemption_result": preemption_result,
                 "preempted_signal": preempted_signal,
+                "preempted_signals": preempted_signals,
+                "duplicate_suppressed": already_active_unchanged,
             }
 
     async def resolve_emergency(
@@ -1105,8 +1828,9 @@ class TrafficStateStore:
         status_value: EmergencyStatus = EmergencyStatus.CLEARED,
         reason: str = "restored_adaptive_after_preemption",
         signal_engine: "AdaptiveSignalEngine | None" = None,
-    ) -> tuple[EmergencyAlert | None, list[str]]:
-        """Resolve an emergency event, archive it, and release/restore preempted signals."""
+        v2v_engine: "V2VEngine | None" = None,
+    ) -> tuple[EmergencyAlert | None, list[str], list[V2VMessage]]:
+        """Resolve an emergency event, archive it, cancel active V2V yields, and release signals."""
         async with self._lock:
             vid = self._find_active_vehicle_id(identifier)
             if vid is None:
@@ -1116,21 +1840,28 @@ class TrafficStateStore:
                     signal_engine=signal_engine,
                 )
                 self._cleanup_dedup_for_vehicle(identifier)
-                return None, released
+                return None, released, []
 
             alert = self.active_emergencies.pop(vid)
-            self.active_routes.pop(vid, None)
+            prior_route = self.active_routes.pop(vid, None)
+            self.route_status.pop(vid, None)
             self._cleanup_dedup_for_vehicle(vid)
             alert.status = status_value
             alert.lifecycle_state = "resolved"
             alert.timestamp = _utc_now()
             self.resolved_emergencies.appendleft(alert.model_copy(deep=True))
+
+            cancellation_msgs = self._cancel_v2v_for_vehicle_locked(
+                alert,
+                prior_route=prior_route,
+                v2v_engine=v2v_engine,
+            )
             released = self._release_preemptions_locked(
                 vid,
                 reason=f"{reason}:{vid}",
                 signal_engine=signal_engine,
             )
-            return alert.model_copy(deep=True), released
+            return alert.model_copy(deep=True), released, cancellation_msgs
 
     async def get_emergency(self, identifier: str) -> EmergencyAlert | None:
         """Fetch an active or recently resolved emergency by vehicle_id or alert_id."""
@@ -1153,110 +1884,130 @@ class TrafficStateStore:
         route: EmergencyRoute | None = None,
         v2v_messages: list[V2VMessage] | None = None,
         signal_engine: "AdaptiveSignalEngine | None" = None,
-    ) -> tuple[list[str], list[str], list[dict]]:
+        graph_router: "DynamicGraphRouter | None" = None,
+        v2v_engine: "V2VEngine | None" = None,
+    ) -> tuple[list[str], list[str], list[dict], EmergencyRoute | None, list[V2VMessage]]:
         """Update active emergency state, route, V2V log, and safe corridor preemption.
 
-        Returns ``(preempted_ids, released_ids, preemption_results)``.
+        Returns ``(preempted_ids, released_ids, preemption_results, effective_route, emitted_v2v)``.
         """
         from ..services.emergency_manager import status_to_lifecycle
 
         async with self._lock:
             released_ids: list[str] = []
             preemption_results: list[dict] = []
+            emitted_v2v: list[V2VMessage] = []
             stored_alert = alert.model_copy(deep=True)
             if stored_alert.lifecycle_state is None:
                 stored_alert.lifecycle_state = status_to_lifecycle(stored_alert.status)
 
             if stored_alert.status in (EmergencyStatus.ARRIVED, EmergencyStatus.CLEARED):
                 self.active_emergencies.pop(stored_alert.vehicle_id, None)
-                self.active_routes.pop(stored_alert.vehicle_id, None)
+                prior_route = self.active_routes.pop(stored_alert.vehicle_id, None)
+                self.route_status.pop(stored_alert.vehicle_id, None)
                 self._cleanup_dedup_for_vehicle(stored_alert.vehicle_id)
                 self.resolved_emergencies.appendleft(stored_alert.model_copy(deep=True))
+
+                if v2v_messages:
+                    self._record_v2v_messages_locked(stored_alert.vehicle_id, v2v_messages)
+                    emitted_v2v.extend(m.model_copy(deep=True) for m in v2v_messages)
+                else:
+                    emitted_v2v.extend(
+                        self._cancel_v2v_for_vehicle_locked(
+                            stored_alert,
+                            prior_route=prior_route,
+                            v2v_engine=v2v_engine,
+                        )
+                    )
+
                 released_ids = self._release_preemptions_locked(
                     stored_alert.vehicle_id,
                     reason=f"emergency_{stored_alert.status.value}:{stored_alert.vehicle_id}",
                     signal_engine=signal_engine,
                 )
-            else:
-                self.active_emergencies[stored_alert.vehicle_id] = stored_alert
-                if route is not None:
-                    self.active_routes[stored_alert.vehicle_id] = route
+                return [], released_ids, preemption_results, None, emitted_v2v
+
+            previous_route = self.active_routes.get(stored_alert.vehicle_id)
+            self.active_emergencies[stored_alert.vehicle_id] = stored_alert
+
+            effective_route = route
+            if effective_route is not None:
+                self.active_routes[stored_alert.vehicle_id] = effective_route
+                self.route_status[stored_alert.vehicle_id] = {
+                    "reachable": True,
+                    "reason": "telemetry_route_supplied",
+                    "detail": None,
+                    "origin_node": stored_alert.origin_node,
+                    "destination_node": stored_alert.destination_node,
+                    "total_cost_sec": effective_route.total_cost_sec,
+                    "avoided_blocked_edges": list(effective_route.avoided_blocked_edges),
+                    "updated_at": effective_route.computed_at.isoformat(),
+                }
+            elif (
+                graph_router is not None
+                and stored_alert.status in (EmergencyStatus.DISPATCHED, EmergencyStatus.EN_ROUTE)
+                and stored_alert.destination_node
+                and stored_alert.destination_node != "PENDING"
+            ):
+                plan = self._plan_and_store_route_locked(
+                    alert=stored_alert,
+                    graph_router=graph_router,
+                    recalculation_reason="telemetry_route_computed",
+                    recalculation_count=(
+                        (previous_route.recalculation_count + 1) if previous_route else 0
+                    ),
+                )
+                effective_route = plan.route
 
             if v2v_messages:
-                for msg in v2v_messages:
-                    self.recent_v2v_messages.appendleft(msg)
-                self.total_v2v_alerts_sent += len(v2v_messages)
+                self._record_v2v_messages_locked(stored_alert.vehicle_id, v2v_messages)
+                emitted_v2v.extend(m.model_copy(deep=True) for m in v2v_messages)
+            elif (
+                v2v_engine is not None
+                and stored_alert.status in (EmergencyStatus.DISPATCHED, EmergencyStatus.EN_ROUTE)
+            ):
+                emitted_v2v.extend(
+                    self._generate_and_store_v2v_locked(stored_alert, effective_route, v2v_engine)
+                )
 
-            preempted_ids: list[str] = []
-            if stored_alert.status in (EmergencyStatus.DISPATCHED, EmergencyStatus.EN_ROUTE):
-                if route is not None:
-                    for junction in route.upcoming_intersections:
-                        if not junction.preemption_required:
-                            continue
-                        int_state = self.intersections.get(junction.intersection_id)
-                        if int_state is None:
-                            continue
-                        matched_app = next(
-                            (
-                                a.approach_id
-                                for a in int_state.config.approaches
-                                if a.direction == junction.approach_direction
-                            ),
-                            None,
-                        )
-                        if signal_engine is not None:
-                            res = self._request_preemption_locked(
-                                intersection_id=junction.intersection_id,
-                                approach_id=matched_app,
-                                vehicle_id=stored_alert.vehicle_id,
-                                alert_id=stored_alert.alert_id,
-                                priority_level=stored_alert.priority_level,
-                                confidence=stored_alert.confidence or 1.0,
-                                reason=f"corridor_preemption:{stored_alert.vehicle_id}",
-                                signal_engine=signal_engine,
-                                requested_at=stored_alert.timestamp,
-                            )
-                            preemption_results.append(res)
-                            if res.get("signal_changed"):
-                                preempted_ids.append(junction.intersection_id)
-                elif stored_alert.intersection_id and stored_alert.approach_id and signal_engine is not None:
-                    res = self._request_preemption_locked(
-                        intersection_id=stored_alert.intersection_id,
-                        approach_id=stored_alert.approach_id,
-                        vehicle_id=stored_alert.vehicle_id,
-                        alert_id=stored_alert.alert_id,
-                        priority_level=stored_alert.priority_level,
-                        confidence=stored_alert.confidence or 1.0,
-                        reason=f"emergency_en_route:{stored_alert.vehicle_id}",
-                        signal_engine=signal_engine,
-                        requested_at=stored_alert.timestamp,
-                    )
-                    preemption_results.append(res)
-                    if res.get("signal_changed"):
-                        preempted_ids.append(stored_alert.intersection_id)
-
-            return preempted_ids, released_ids, preemption_results
+            preempted_ids, route_released, preemption_results = (
+                self._apply_corridor_preemption_locked(
+                    alert=stored_alert,
+                    route=effective_route,
+                    signal_engine=signal_engine,
+                    previous_route=previous_route if effective_route is not None else None,
+                )
+            )
+            released_ids.extend(route_released)
+            return (
+                preempted_ids,
+                released_ids,
+                preemption_results,
+                effective_route.model_copy(deep=True) if effective_route is not None else None,
+                emitted_v2v,
+            )
 
     async def clear_emergency(
         self,
         vehicle_id: str,
         signal_engine: "AdaptiveSignalEngine | None" = None,
-    ) -> list[str]:
-        """Clear an emergency vehicle and restore affected preempted signals to adaptive mode."""
-        _, released = await self.resolve_emergency(
+        v2v_engine: "V2VEngine | None" = None,
+    ) -> tuple[list[str], list[V2VMessage]]:
+        """Clear an emergency vehicle, cancel active yields, and restore preempted signals."""
+        _, released, cancelled_v2v = await self.resolve_emergency(
             vehicle_id,
             status_value=EmergencyStatus.CLEARED,
             reason="restored_adaptive_after_preemption",
             signal_engine=signal_engine,
+            v2v_engine=v2v_engine,
         )
-        return released
+        return released, cancelled_v2v
 
     async def add_v2v_messages(self, messages: list[V2VMessage]) -> int:
         """Append standalone V2V alerts into the bounded message feed."""
         async with self._lock:
             for msg in messages:
-                self.recent_v2v_messages.appendleft(msg)
-            self.total_v2v_alerts_sent += len(messages)
+                self._record_v2v_messages_locked(msg.sender_vehicle_id, [msg])
             return len(messages)
 
     async def get_snapshot(self) -> DashboardSnapshot:

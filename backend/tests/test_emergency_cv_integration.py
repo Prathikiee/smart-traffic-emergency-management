@@ -304,6 +304,13 @@ def test_emergency_lifecycle_detected_active_resolved_and_ws_broadcast() -> None
             assert ws_active_sig["payload"]["signal"]["control_mode"] == "preempted"
             assert ws_active_sig["payload"]["signal"]["target_approach_id"] == "INT-02_S"
 
+            ws_active_v2v = ws.receive_json()
+            assert ws_active_v2v["event"] == "V2V_NOTIFICATION"
+            active_alerts = ws_active_v2v["payload"]["alerts"]
+            assert len(active_alerts) >= 1
+            assert all(m["simulated"] is True and m["status"] == "active" for m in active_alerts)
+            assert any("INT-02" in m["target_intersection_ids"] for m in active_alerts)
+
             # 3. Transition active -> resolved
             r_resolve = client.post(
                 f"/api/v1/emergency/{alert_id}/resolve",
@@ -314,6 +321,7 @@ def test_emergency_lifecycle_detected_active_resolved_and_ws_broadcast() -> None
             assert r_resolve.json()["alert"]["status"] == "cleared"
             assert r_resolve.json()["alert"]["lifecycle_state"] == "resolved"
             assert r_resolve.json()["released_intersections"] == ["INT-02"]
+            assert len(r_resolve.json()["cancelled_v2v_messages"]) == 1
 
             ws_resolve = ws.receive_json()
             assert ws_resolve["event"] == "EMERGENCY_ALERT"
@@ -324,6 +332,14 @@ def test_emergency_lifecycle_detected_active_resolved_and_ws_broadcast() -> None
             assert ws_resolve_sig["event"] == "SIGNAL_UPDATE"
             assert ws_resolve_sig["payload"]["signal"]["intersection_id"] == "INT-02"
             assert ws_resolve_sig["payload"]["signal"]["control_mode"] == "adaptive"
+
+            ws_resolve_v2v = ws.receive_json()
+            assert ws_resolve_v2v["event"] == "V2V_NOTIFICATION"
+            cancel_msg = ws_resolve_v2v["payload"]["alerts"][0]
+            assert cancel_msg["message_type"] == "cancellation"
+            assert cancel_msg["action"] == "corridor_cleared"
+            assert cancel_msg["status"] == "cancelled"
+            assert cancel_msg["simulated"] is True
 
         assert client.get("/api/v1/emergency/active").json()["vehicles"] == []
         history = client.get("/api/v1/emergency/history").json()

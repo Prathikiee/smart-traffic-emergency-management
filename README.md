@@ -89,11 +89,12 @@ Open `http://localhost:5173` in your browser (Vite proxies `/api` and `/ws` to `
 4. Status badges reflect real stream availability (`LIVE`, `WAITING FOR CAMERA`, `DISCONNECTED`, or `ERROR`), along with the latest frame ID, byte size, and timestamp from `GET /api/v1/camera/status`. Use **Reconnect** / **Retry Stream** to re-establish an interrupted feed.
 
 ### 6. Additional Module Setup
-- **Medha (`emergency_module/`)**:
+- **Medha (`emergency_module/` — Dynamic Route Guidance & Simulated V2V)**:
   ```powershell
   pip install -r .\emergency_module\requirements.txt
   python -m emergency_module.src.runner --backend-url http://127.0.0.1:8000
   ```
+  - All V2V warnings, yield instructions, and cancellation alerts in this repository are **software simulations** (`simulated: true`, `hardware_radio: false`) scoped to the canonical `CityTopology`; no real DSRC/C-V2X hardware radios or physical traffic signals are controlled.
 - **SUMO Simulation (`simulation/`, Optional)**:
   Install Eclipse SUMO for Windows, set `$env:SUMO_HOME`, and build the `.net.xml` network:
   ```powershell
@@ -105,8 +106,8 @@ Open `http://localhost:5173` in your browser (Vite proxies `/api` and `/ws` to `
 
 ## Running Tests
 ```powershell
-# Backend & shared contract tests
-python -m pytest shared/tests backend/tests -v
+# Shared contracts, backend, and emergency routing/V2V tests
+python -m pytest shared/tests backend/tests emergency_module/tests -v
 
 # Frontend camera feed & contract tests + production build
 cd frontend

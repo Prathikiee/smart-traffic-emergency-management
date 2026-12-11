@@ -17,7 +17,7 @@ from .api import (
     telemetry_router,
 )
 from .config import Settings, get_settings, load_topology
-from .services import AdaptiveSignalEngine, EmergencyDetector
+from .services import AdaptiveSignalEngine, DynamicGraphRouter, EmergencyDetector, V2VEngine
 from .services.signal_engine import SignalSafetyConfig
 from .state import CameraFrameStore, TrafficStateStore
 from .ws import ConnectionManager
@@ -46,6 +46,8 @@ def _init_state(app: FastAPI, settings: Settings) -> None:
         max_future_skew_sec=settings.emergency_max_future_skew_sec,
         untracked_cooldown_sec=settings.emergency_untracked_cooldown_sec,
     )
+    app.state.graph_router = DynamicGraphRouter(topology=topology)
+    app.state.v2v_engine = V2VEngine(topology=topology)
     app.state.ws_manager = ConnectionManager()
 
 

@@ -77,11 +77,37 @@ class CVEmergencySightingRequest(BaseModel):
     sightings: list[VehicleDetection] = Field(min_length=1)
 
 
+class EdgeWeightUpdateRequest(BaseModel):
+    """Simulation/operator update for road edge congestion or closure status."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    blocked: bool | None = None
+    density_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    effective_speed_mps: float | None = Field(default=None, gt=0.0)
+    reason: str | None = None
+
+
 class EmergencyLifecycleUpdate(BaseModel):
     """Lifecycle transition request (activate or resolve) for an emergency event."""
 
     model_config = ConfigDict(extra="forbid")
 
+    reason: str | None = None
+    origin_node: str | None = None
+    destination_node: str | None = None
+    speed_mps: float | None = Field(default=None, gt=0.0)
+
+
+class EmergencyRouteRequest(BaseModel):
+    """Request to compute or refresh congestion-aware emergency route guidance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    origin_node: str | None = None
+    destination_node: str | None = None
+    speed_mps: float | None = Field(default=None, gt=0.0)
+    force_recalculate: bool = False
     reason: str | None = None
 
 
@@ -109,6 +135,13 @@ class EmergencyRoute(BaseModel):
     baseline_travel_time_sec: float = Field(ge=0.0)
     time_saved_sec: float = Field(default=0.0, ge=0.0)
     upcoming_intersections: list[CorridorIntersectionETA] = Field(default_factory=list)
+    origin_node: str | None = None
+    destination_node: str | None = None
+    total_cost_sec: float | None = Field(default=None, ge=0.0)
+    avoided_blocked_edges: list[str] = Field(default_factory=list)
+    recalculation_reason: str | None = None
+    recalculation_count: int = Field(default=0, ge=0)
+    congestion_signature: str | None = None
     computed_at: datetime = Field(default_factory=_utc_now)
 
 
@@ -118,13 +151,19 @@ class V2VMessage(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     message_id: str
+    alert_id: str | None = None
+    emergency_id: str | None = None
     sender_vehicle_id: str
     target_edge_ids: list[str]
+    target_intersection_ids: list[str] = Field(default_factory=list)
     target_vehicle_ids: list[str] = Field(default_factory=list)
     broadcast_center: GeoPoint
     radius_m: float = Field(default=350.0, gt=0.0)
     action: V2VAction
     severity: AlertSeverity = AlertSeverity.CRITICAL
+    message_type: str = "warning"
+    status: str = "active"
+    simulated: bool = True
     message: str
     eta_sec: float | None = Field(default=None, ge=0.0)
     timestamp: datetime = Field(default_factory=_utc_now)

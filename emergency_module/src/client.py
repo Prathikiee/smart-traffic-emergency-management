@@ -45,8 +45,21 @@ class EmergencyBackendClient:
             resp.raise_for_status()
             return resp.json()
 
-    def activate_emergency(self, identifier: str, reason: str | None = None) -> dict:
-        body = EmergencyLifecycleUpdate(reason=reason).model_dump(mode="json")
+    def activate_emergency(
+        self,
+        identifier: str,
+        reason: str | None = None,
+        *,
+        destination_node: str | None = None,
+        origin_node: str | None = None,
+        speed_mps: float | None = None,
+    ) -> dict:
+        body = EmergencyLifecycleUpdate(
+            reason=reason,
+            origin_node=origin_node,
+            destination_node=destination_node,
+            speed_mps=speed_mps,
+        ).model_dump(mode="json")
         with httpx.Client(timeout=self.timeout_sec, trust_env=self.trust_env) as client:
             resp = client.post(
                 f"{self.base_url}/api/v1/emergency/{identifier}/activate",
@@ -61,6 +74,21 @@ class EmergencyBackendClient:
             resp = client.post(
                 f"{self.base_url}/api/v1/emergency/{identifier}/resolve",
                 json=body,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    def fetch_emergency_route(self, identifier: str) -> dict:
+        with httpx.Client(timeout=self.timeout_sec, trust_env=self.trust_env) as client:
+            resp = client.get(f"{self.base_url}/api/v1/emergency/{identifier}/route")
+            resp.raise_for_status()
+            return resp.json()
+
+    def fetch_v2v_status(self, limit: int = 50) -> dict:
+        with httpx.Client(timeout=self.timeout_sec, trust_env=self.trust_env) as client:
+            resp = client.get(
+                f"{self.base_url}/api/v1/v2v/status",
+                params={"limit": limit},
             )
             resp.raise_for_status()
             return resp.json()

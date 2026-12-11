@@ -199,6 +199,39 @@ async def ingest_cv_telemetry(
         },
     )
 
+    recalculated_routes = []
+    if result["updated_edge_weights"] and store.active_routes:
+        graph_router = request.app.state.graph_router
+        v2v_engine = request.app.state.v2v_engine
+        recalc = await store.recalculate_active_routes(
+            graph_router=graph_router,
+            v2v_engine=v2v_engine,
+            signal_engine=signal_engine,
+            reason=f"cv_congestion:{payload.intersection_id}",
+        )
+        recalculated_routes = recalc["updated_routes"]
+        for route in recalculated_routes:
+            await ws_manager.broadcast(WsEventType.ROUTE_UPDATE, route.model_dump(mode="json"))
+        if recalc["v2v_messages"]:
+            await ws_manager.broadcast(
+                WsEventType.V2V_NOTIFICATION,
+                {"alerts": [m.model_dump(mode="json") for m in recalc["v2v_messages"]]},
+            )
+        for int_id in recalc["changed_intersections"]:
+            int_state = store.intersections.get(int_id)
+            if int_state is not None:
+                await ws_manager.broadcast(
+                    WsEventType.SIGNAL_UPDATE,
+                    {
+                        "signal": int_state.signal.model_dump(mode="json"),
+                        "recommendation": (
+                            int_state.latest_recommendation.model_dump(mode="json")
+                            if int_state.latest_recommendation
+                            else None
+                        ),
+                    },
+                )
+
     emg_result = {
         "created_alerts": [],
         "updated_alerts": [],

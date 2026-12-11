@@ -68,6 +68,7 @@ class V2VAction(str, Enum):
     CLEAR_CENTER_LANE = "clear_center_lane"
     HOLD_BEFORE_INTERSECTION = "hold_before_intersection"
     CORRIDOR_CLEARING = "corridor_clearing"
+    CORRIDOR_CLEARED = "corridor_cleared"
 
 
 class AlertSeverity(str, Enum):

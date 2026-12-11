@@ -36,6 +36,9 @@ Returns the full `DashboardSnapshot` (intersections, signal states, edge weights
 ### `GET /api/v1/network/weights`
 Returns live congestion-adjusted `EdgeWeight` map consumed by `emergency_module` (NetworkX).
 
+### `PATCH /api/v1/network/edges/{edge_id}`
+Updates congestion (`density_score`, `effective_speed_mps`) or road closure (`blocked`) on a canonical topology edge (`EdgeWeightUpdateRequest`), automatically re-evaluating active emergency routes and broadcasting `ROUTE_UPDATE`, `V2V_NOTIFICATION`, and `SIGNAL_UPDATE` events when rerouting occurs.
+
 **Response `200 OK`**
 ```json
 {
@@ -198,7 +201,10 @@ Overrides an intersection's `SignalTiming` mode or active green phase.
 ## 4. Emergency, Routing & V2V Endpoints (`emergency_module` / Frontend <-> Backend)
 
 ### `POST /api/v1/emergency/dispatch`
-Dispatches a new emergency run from the UI or demo trigger (`EmergencyTriggerRequest`).
+Dispatches a new emergency run from the UI or demo trigger (`EmergencyTriggerRequest`), computes initial congestion-aware route guidance, generates simulated targeted V2V warnings/yields, requests safe corridor preemption, and broadcasts `EMERGENCY_ALERT`, `SIGNAL_UPDATE`, `ROUTE_UPDATE`, and `V2V_NOTIFICATION`.
+
+### `GET /api/v1/emergency/{identifier}/route` and `POST /api/v1/emergency/{identifier}/route`
+Retrieves the active `EmergencyRoute` and reachability metadata (`reachable`, `total_cost_sec`, `avoided_blocked_edges`) or computes/recalculates congestion-aware route guidance (`EmergencyRouteRequest`), handling invalid locations (`422`) and blocked unreachable destinations gracefully.
 
 **Request Body**
 ```json
@@ -290,13 +296,13 @@ Accepts CV emergency vehicle sightings (`CVEmergencySightingRequest`), validates
 Retrieves resolved emergency history or a single alert (by `vehicle_id` or `alert_id`) along with its `v2v_target_context` (`target_edge_ids`, `target_intersection_ids`).
 
 ### `POST /api/v1/emergency/{identifier}/activate` and `POST /api/v1/emergency/{identifier}/resolve`
-Manages emergency lifecycle transitions (`detected` -> `active` (`en_route`) -> `resolved` (`cleared`)), releasing any preempted intersections and broadcasting `EMERGENCY_ALERT` and `SIGNAL_UPDATE` over `/ws/dashboard`.
+Manages emergency lifecycle transitions (`detected` -> `active` (`en_route`) -> `resolved` (`cleared`)): activation accepts optional `origin_node` / `destination_node` / `speed_mps`, initiates route guidance (when destination known) and simulated V2V corridor warnings/yields, and requests safe signal preemption while suppressing unchanged duplicate calls; resolution cancels active V2V yield instructions, publishes a `corridor_cleared` cancellation message, releases preempted intersections back to `adaptive` mode, and broadcasts over `/ws/dashboard`.
 
 ### `POST /api/v1/emergency/{vehicle_id}/clear`
-Clears the active emergency and restores preempted intersections back to `adaptive` mode.
+Clears the active emergency, cancels active simulated V2V yield instructions, and restores preempted intersections back to `adaptive` mode.
 
-### `POST /api/v1/v2v/alerts` and `GET /api/v1/v2v/alerts`
-Ingests or retrieves standalone `V2VMessage` broadcasts.
+### `POST /api/v1/v2v/alerts`, `GET /api/v1/v2v/alerts`, and `GET /api/v1/v2v/status`
+Ingests standalone `V2VMessage` batches, retrieves filtered simulated V2V broadcasts (`active_only`, `vehicle_id`, `emergency_id`), or returns simulated V2V status (`simulation_only: true`, `hardware_radio: false`, active per-vehicle targets).
 
 ---
 
