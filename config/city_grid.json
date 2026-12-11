@@ -1,0 +1,83 @@
+{
+  "city_name": "MetroGrid-6",
+  "intersections": [
+    {
+      "intersection_id": "INT-01",
+      "name": "Central Ave & 1st St",
+      "position": { "x": 0.0, "y": 400.0, "lat": 12.9716, "lon": 77.5946 },
+      "sumo_tls_id": "INT-01",
+      "approaches": [
+        { "approach_id": "INT-01_E", "direction": "E", "incoming_edge_id": "EDGE_02_01", "lanes": 2, "sumo_lane_ids": ["EDGE_02_01_0", "EDGE_02_01_1"] },
+        { "approach_id": "INT-01_S", "direction": "S", "incoming_edge_id": "EDGE_04_01", "lanes": 2, "sumo_lane_ids": ["EDGE_04_01_0", "EDGE_04_01_1"] }
+      ]
+    },
+    {
+      "intersection_id": "INT-02",
+      "name": "Central Ave & 2nd St",
+      "position": { "x": 400.0, "y": 400.0, "lat": 12.9716, "lon": 77.5982 },
+      "sumo_tls_id": "INT-02",
+      "approaches": [
+        { "approach_id": "INT-02_W", "direction": "W", "incoming_edge_id": "EDGE_01_02", "lanes": 2, "sumo_lane_ids": ["EDGE_01_02_0", "EDGE_01_02_1"] },
+        { "approach_id": "INT-02_E", "direction": "E", "incoming_edge_id": "EDGE_03_02", "lanes": 2, "sumo_lane_ids": ["EDGE_03_02_0", "EDGE_03_02_1"] },
+        { "approach_id": "INT-02_S", "direction": "S", "incoming_edge_id": "EDGE_05_02", "lanes": 2, "sumo_lane_ids": ["EDGE_05_02_0", "EDGE_05_02_1"] }
+      ]
+    },
+    {
+      "intersection_id": "INT-03",
+      "name": "Central Ave & Hospital Blvd",
+      "position": { "x": 800.0, "y": 400.0, "lat": 12.9716, "lon": 77.6018 },
+      "sumo_tls_id": "INT-03",
+      "approaches": [
+        { "approach_id": "INT-03_W", "direction": "W", "incoming_edge_id": "EDGE_02_03", "lanes": 2, "sumo_lane_ids": ["EDGE_02_03_0", "EDGE_02_03_1"] },
+        { "approach_id": "INT-03_S", "direction": "S", "incoming_edge_id": "EDGE_06_03", "lanes": 2, "sumo_lane_ids": ["EDGE_06_03_0", "EDGE_06_03_1"] }
+      ]
+    },
+    {
+      "intersection_id": "INT-04",
+      "name": "Market Rd & 1st St",
+      "position": { "x": 0.0, "y": 0.0, "lat": 12.9680, "lon": 77.5946 },
+      "sumo_tls_id": "INT-04",
+      "approaches": [
+        { "approach_id": "INT-04_N", "direction": "N", "incoming_edge_id": "EDGE_01_04", "lanes": 2, "sumo_lane_ids": ["EDGE_01_04_0", "EDGE_01_04_1"] },
+        { "approach_id": "INT-04_E", "direction": "E", "incoming_edge_id": "EDGE_05_04", "lanes": 2, "sumo_lane_ids": ["EDGE_05_04_0", "EDGE_05_04_1"] }
+      ]
+    },
+    {
+      "intersection_id": "INT-05",
+      "name": "Market Rd & 2nd St",
+      "position": { "x": 400.0, "y": 0.0, "lat": 12.9680, "lon": 77.5982 },
+      "sumo_tls_id": "INT-05",
+      "approaches": [
+        { "approach_id": "INT-05_N", "direction": "N", "incoming_edge_id": "EDGE_02_05", "lanes": 2, "sumo_lane_ids": ["EDGE_02_05_0", "EDGE_02_05_1"] },
+        { "approach_id": "INT-05_W", "direction": "W", "incoming_edge_id": "EDGE_04_05", "lanes": 2, "sumo_lane_ids": ["EDGE_04_05_0", "EDGE_04_05_1"] },
+        { "approach_id": "INT-05_E", "direction": "E", "incoming_edge_id": "EDGE_06_05", "lanes": 2, "sumo_lane_ids": ["EDGE_06_05_0", "EDGE_06_05_1"] }
+      ]
+    },
+    {
+      "intersection_id": "INT-06",
+      "name": "Market Rd & Hospital Blvd",
+      "position": { "x": 800.0, "y": 0.0, "lat": 12.9680, "lon": 77.6018 },
+      "sumo_tls_id": "INT-06",
+      "approaches": [
+        { "approach_id": "INT-06_N", "direction": "N", "incoming_edge_id": "EDGE_03_06", "lanes": 2, "sumo_lane_ids": ["EDGE_03_06_0", "EDGE_03_06_1"] },
+        { "approach_id": "INT-06_W", "direction": "W", "incoming_edge_id": "EDGE_05_06", "lanes": 2, "sumo_lane_ids": ["EDGE_05_06_0", "EDGE_05_06_1"] }
+      ]
+    }
+  ],
+  "edges": [
+    { "edge_id": "EDGE_01_02", "from_intersection": "INT-01", "to_intersection": "INT-02", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "E" },
+    { "edge_id": "EDGE_02_01", "from_intersection": "INT-02", "to_intersection": "INT-01", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "W" },
+    { "edge_id": "EDGE_02_03", "from_intersection": "INT-02", "to_intersection": "INT-03", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "E" },
+    { "edge_id": "EDGE_03_02", "from_intersection": "INT-03", "to_intersection": "INT-02", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "W" },
+    { "edge_id": "EDGE_04_05", "from_intersection": "INT-04", "to_intersection": "INT-05", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "E" },
+    { "edge_id": "EDGE_05_04", "from_intersection": "INT-05", "to_intersection": "INT-04", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "W" },
+    { "edge_id": "EDGE_05_06", "from_intersection": "INT-05", "to_intersection": "INT-06", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "E" },
+    { "edge_id": "EDGE_06_05", "from_intersection": "INT-06", "to_intersection": "INT-05", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "W" },
+    { "edge_id": "EDGE_01_04", "from_intersection": "INT-01", "to_intersection": "INT-04", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "S" },
+    { "edge_id": "EDGE_04_01", "from_intersection": "INT-04", "to_intersection": "INT-01", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "N" },
+    { "edge_id": "EDGE_02_05", "from_intersection": "INT-02", "to_intersection": "INT-05", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "S" },
+    { "edge_id": "EDGE_05_02", "from_intersection": "INT-05", "to_intersection": "INT-02", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "N" },
+    { "edge_id": "EDGE_03_06", "from_intersection": "INT-03", "to_intersection": "INT-06", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "S" },
+    { "edge_id": "EDGE_06_03", "from_intersection": "INT-06", "to_intersection": "INT-03", "length_m": 400.0, "speed_limit_mps": 13.89, "lanes": 2, "direction": "N" }
+  ]
+}

@@ -1,0 +1,15 @@
+# Core lightweight dependencies for shared contracts and FastAPI backend.
+# Module-specific heavy dependencies remain isolated in:
+#   - cv_module/requirements.txt        (OpenCV, Ultralytics YOLO)
+#   - emergency_module/requirements.txt (NetworkX)
+#   - frontend/package.json             (React, Vite, TypeScript)
+
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+pydantic>=2.6.0,<3.0.0
+pydantic-settings>=2.2.0
+httpx>=0.27.0
+pytest>=8.0.0
+websockets>=12.0
+python-dotenv>=1.0.0
+PyYAML>=6.0.0

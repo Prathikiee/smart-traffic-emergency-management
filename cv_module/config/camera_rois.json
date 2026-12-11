@@ -1,0 +1,20 @@
+{
+  "cameras": [
+    {
+      "source_id": "cam-int01",
+      "intersection_id": "INT-01",
+      "rois": [
+        {
+          "approach_id": "INT-01_E",
+          "direction": "E",
+          "polygon_norm": [[0.52, 0.35], [0.95, 0.35], [0.95, 0.65], [0.52, 0.65]]
+        },
+        {
+          "approach_id": "INT-01_S",
+          "direction": "S",
+          "polygon_norm": [[0.35, 0.55], [0.65, 0.55], [0.65, 0.98], [0.35, 0.98]]
+        }
+      ]
+    }
+  ]
+}

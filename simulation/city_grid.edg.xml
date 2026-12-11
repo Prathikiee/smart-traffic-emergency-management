@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<edges>
+    <edge id="EDGE_01_02" from="INT-01" to="INT-02" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_02_01" from="INT-02" to="INT-01" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_02_03" from="INT-02" to="INT-03" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_03_02" from="INT-03" to="INT-02" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_04_05" from="INT-04" to="INT-05" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_05_04" from="INT-05" to="INT-04" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_05_06" from="INT-05" to="INT-06" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_06_05" from="INT-06" to="INT-05" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_01_04" from="INT-01" to="INT-04" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_04_01" from="INT-04" to="INT-01" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_02_05" from="INT-02" to="INT-05" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_05_02" from="INT-05" to="INT-02" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_03_06" from="INT-03" to="INT-06" numLanes="2" speed="13.89"/>
+    <edge id="EDGE_06_03" from="INT-06" to="INT-03" numLanes="2" speed="13.89"/>
+</edges>

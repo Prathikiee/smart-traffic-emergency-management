@@ -221,3 +221,24 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Node / Frontend (Vite + React)
+frontend/node_modules/
+frontend/dist/
+npm-debug.log*
+
+# Computer Vision weights & large media assets
+*.pt
+*.onnx
+*.engine
+cv_module/sample_videos/*.mp4
+cv_module/sample_videos/*.avi
+
+# SUMO simulation runtime outputs
+simulation/*.log
+simulation/*.xml.bak
+simulation/tripinfo*.xml
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db

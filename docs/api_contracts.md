@@ -1,0 +1,321 @@
+# API & WebSocket Contracts
+
+Base URL (local development): `http://localhost:8000`
+Interactive OpenAPI docs: `http://localhost:8000/docs`
+
+All schemas are enforced in Python by `shared/traffic_contracts` (Pydantic v2) and mirrored in `frontend/src/types/contracts.ts`.
+
+---
+
+## 1. System & Health Endpoints
+
+### `GET /api/health`
+Primary health check for readiness, uptime, and connected dashboard count.
+
+**Response `200 OK`**
+```json
+{
+  "status": "ok",
+  "service": "smart-traffic-backend",
+  "version": "0.1.0",
+  "mode": "mock",
+  "sim_running": false,
+  "ws_clients": 1,
+  "intersections_loaded": 6,
+  "uptime_sec": 12.45,
+  "timestamp": "2026-12-11T06:30:00Z"
+}
+```
+
+### `GET /api/v1/topology`
+Returns the canonical `CityTopology` loaded from `config/city_grid.json`.
+
+### `GET /api/v1/state`
+Returns the full `DashboardSnapshot` (intersections, signal states, edge weights, active emergencies, routes, recent V2V messages, and KPIs) for initial frontend hydration.
+
+### `GET /api/v1/network/weights`
+Returns live congestion-adjusted `EdgeWeight` map consumed by `emergency_module` (NetworkX).
+
+**Response `200 OK`**
+```json
+{
+  "EDGE_01_02": {
+    "edge_id": "EDGE_01_02",
+    "from_intersection": "INT-01",
+    "to_intersection": "INT-02",
+    "density_score": 0.68,
+    "congestion_level": "high",
+    "effective_speed_mps": 6.81,
+    "travel_time_sec": 58.74,
+    "blocked": false
+  }
+}
+```
+
+---
+
+## 2. Computer Vision Telemetry Endpoints (`cv_module` -> Backend)
+
+### `POST /api/v1/telemetry/cv`
+Accepts a `TrafficDensity` payload containing per-approach density metrics and optional `VehicleDetection` records.
+
+**Request Body (`TrafficDensity`)**
+```json
+{
+  "source_id": "cam-int02",
+  "intersection_id": "INT-02",
+  "timestamp": "2026-12-11T06:31:00Z",
+  "frame_id": 124,
+  "fps": 2.0,
+  "approaches": [
+    {
+      "approach_id": "INT-02_S",
+      "direction": "S",
+      "vehicle_counts": { "car": 18, "bus": 2 },
+      "total_vehicles": 20,
+      "pcu_load": 23.0,
+      "density_score": 0.82,
+      "queue_length_m": 95.0,
+      "avg_speed_mps": 4.5,
+      "congestion_level": "high",
+      "emergency_detected": false
+    },
+    {
+      "approach_id": "INT-02_E",
+      "direction": "E",
+      "vehicle_counts": { "car": 3 },
+      "total_vehicles": 3,
+      "pcu_load": 3.0,
+      "density_score": 0.15,
+      "queue_length_m": 15.0,
+      "avg_speed_mps": 11.2,
+      "congestion_level": "low",
+      "emergency_detected": false
+    }
+  ],
+  "detections": [
+    {
+      "track_id": 7,
+      "vehicle_class": "car",
+      "confidence": 0.94,
+      "approach_id": "INT-02_S",
+      "bbox": { "x1": 0.12, "y1": 0.34, "x2": 0.25, "y2": 0.49 },
+      "is_emergency": false
+    }
+  ],
+  "emergency_sightings": []
+}
+```
+
+**Response `200 OK`**
+```json
+{
+  "accepted": true,
+  "intersection_id": "INT-02",
+  "recommendation": {
+    "intersection_id": "INT-02",
+    "computed_at": "2026-12-11T06:31:00.012Z",
+    "ns_demand_pcu": 23.0,
+    "ew_demand_pcu": 3.0,
+    "recommended_ns_green_sec": 45,
+    "recommended_ew_green_sec": 15,
+    "estimated_wait_reduction_pct": 26.9,
+    "applied": true
+  },
+  "emergency_triggered": false
+}
+```
+
+### `GET /api/v1/intersections` and `GET /api/v1/intersections/{intersection_id}`
+Returns live `IntersectionLiveState` including current `SignalTiming`.
+
+---
+
+## 3. Adaptive Signal Control Endpoints
+
+### `GET /api/v1/signals/recommendations`
+Returns the latest `AdaptiveTimingRecommendation` keyed by `intersection_id`.
+
+### `POST /api/v1/signals/{intersection_id}/override`
+Overrides an intersection's `SignalTiming` mode or active green phase.
+
+**Request Body (`SignalOverrideRequest`)**
+```json
+{
+  "mode": "manual",
+  "force_green_direction": "N",
+  "duration_sec": 35,
+  "reason": "operator_manual_clear"
+}
+```
+
+**Response `200 OK` (`SignalTiming`)**
+```json
+{
+  "intersection_id": "INT-02",
+  "control_mode": "manual",
+  "current_phase_id": "NS",
+  "phase_colors": {
+    "N": "green",
+    "S": "green",
+    "E": "red",
+    "W": "red"
+  },
+  "remaining_sec": 35.0,
+  "cycle_length_sec": 70,
+  "recommended_phases": [
+    {
+      "phase_id": "NS",
+      "green_directions": ["N", "S"],
+      "recommended_green_sec": 45,
+      "baseline_green_sec": 30,
+      "min_green_sec": 15,
+      "max_green_sec": 45
+    },
+    {
+      "phase_id": "EW",
+      "green_directions": ["E", "W"],
+      "recommended_green_sec": 15,
+      "baseline_green_sec": 30,
+      "min_green_sec": 15,
+      "max_green_sec": 45
+    }
+  ],
+  "preempted_for_vehicle_id": null,
+  "reason": "operator_manual_clear",
+  "updated_at": "2026-12-11T06:31:10Z"
+}
+```
+
+---
+
+## 4. Emergency, Routing & V2V Endpoints (`emergency_module` / Frontend <-> Backend)
+
+### `POST /api/v1/emergency/dispatch`
+Dispatches a new emergency run from the UI or demo trigger (`EmergencyTriggerRequest`).
+
+**Request Body**
+```json
+{
+  "vehicle_id": "AMB-101",
+  "vehicle_type": "ambulance",
+  "origin_node": "INT-04",
+  "destination_node": "INT-03",
+  "speed_mps": 16.0
+}
+```
+
+### `POST /api/v1/emergency/telemetry`
+Accepts a bundled `EmergencyDispatchPayload` (`EmergencyAlert`, `EmergencyRoute`, and `V2VMessage[]`) from `emergency_module`.
+
+**Request Body**
+```json
+{
+  "alert": {
+    "alert_id": "EMG-001",
+    "vehicle_id": "AMB-101",
+    "vehicle_type": "ambulance",
+    "status": "en_route",
+    "position": { "x": 200.0, "y": 0.0 },
+    "current_edge_id": "EDGE_04_05",
+    "heading_deg": 90.0,
+    "speed_mps": 17.5,
+    "origin_node": "INT-04",
+    "destination_node": "INT-03",
+    "priority_level": 1,
+    "detected_by": "gps_beacon",
+    "timestamp": "2026-12-11T06:32:00Z"
+  },
+  "route": {
+    "vehicle_id": "AMB-101",
+    "route_id": "RT-001",
+    "node_sequence": ["INT-04", "INT-05", "INT-06", "INT-03"],
+    "edge_sequence": ["EDGE_04_05", "EDGE_05_06", "EDGE_06_03"],
+    "total_distance_m": 1200.0,
+    "estimated_travel_time_sec": 70.0,
+    "baseline_travel_time_sec": 105.0,
+    "time_saved_sec": 35.0,
+    "upcoming_intersections": [
+      {
+        "intersection_id": "INT-05",
+        "approach_direction": "W",
+        "eta_sec": 12.0,
+        "distance_m": 200.0,
+        "preemption_required": true
+      }
+    ],
+    "computed_at": "2026-12-11T06:32:00Z"
+  },
+  "v2v_messages": [
+    {
+      "message_id": "V2V-001",
+      "sender_vehicle_id": "AMB-101",
+      "target_edge_ids": ["EDGE_04_05", "EDGE_05_06"],
+      "target_vehicle_ids": ["veh_14", "veh_22"],
+      "broadcast_center": { "x": 200.0, "y": 0.0 },
+      "radius_m": 350.0,
+      "action": "yield_right",
+      "severity": "critical",
+      "message": "Code-3 ambulance approaching from West. Yield right lane.",
+      "eta_sec": 12.0,
+      "timestamp": "2026-12-11T06:32:00Z",
+      "expires_at": "2026-12-11T06:32:15Z"
+    }
+  ]
+}
+```
+
+**Response `200 OK`**
+```json
+{
+  "accepted": true,
+  "preempted_intersections": ["INT-05"],
+  "alerts_broadcast": 1
+}
+```
+
+### `GET /api/v1/emergency/active`
+Returns active `EmergencyAlert` list and `EmergencyRoute` map.
+
+### `POST /api/v1/emergency/{vehicle_id}/clear`
+Clears the active emergency and restores preempted intersections back to `adaptive` mode.
+
+### `POST /api/v1/v2v/alerts` and `GET /api/v1/v2v/alerts`
+Ingests or retrieves standalone `V2VMessage` broadcasts.
+
+---
+
+## 5. WebSocket Contract (`ws://localhost:8000/ws/dashboard`)
+
+Optional topic filter query string: `?topics=density,signal,emergency,v2v,tick`
+
+**Message Envelope (`WsMessage`)**
+```json
+{
+  "event": "V2V_NOTIFICATION",
+  "timestamp": "2026-12-11T06:32:00.050Z",
+  "seq": 14,
+  "payload": {
+    "alerts": [
+      {
+        "message_id": "V2V-001",
+        "sender_vehicle_id": "AMB-101",
+        "target_edge_ids": ["EDGE_04_05"],
+        "action": "yield_right",
+        "severity": "critical",
+        "message": "Code-3 ambulance approaching from West. Yield right lane."
+      }
+    ]
+  }
+}
+```
+
+### Supported `WsEventType` Values
+- `STATE_SNAPSHOT`: Sent immediately on WebSocket connection (`DashboardSnapshot`).
+- `DENSITY_UPDATE`: Broadcast when CV or simulation telemetry updates an intersection.
+- `SIGNAL_UPDATE`: Broadcast when adaptive recommendations change or preemption locks/clears.
+- `EMERGENCY_ALERT`: Broadcast when an emergency vehicle is detected, updated, or dispatched.
+- `ROUTE_UPDATE`: Broadcast when `emergency_module` publishes a new or updated `EmergencyRoute`.
+- `V2V_NOTIFICATION`: Broadcast when `V2VMessage` items are received.
+- `SIMULATION_TICK`: Periodic simulation heartbeat & KPI metrics.
+- `SYSTEM_STATUS`: Backend mode switches and module health changes.

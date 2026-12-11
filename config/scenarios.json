@@ -1,0 +1,19 @@
+{
+  "scenarios": [
+    {
+      "scenario_id": "rush_hour_ns",
+      "name": "North-South Rush Hour Surge",
+      "description": "High vehicle density along vertical corridors to showcase adaptive signal timing."
+    },
+    {
+      "scenario_id": "congestion_reroute",
+      "name": "Central Avenue Bottleneck",
+      "description": "Severe congestion on EDGE_01_02/EDGE_02_03 triggering dynamic NetworkX rerouting."
+    },
+    {
+      "scenario_id": "ambulance_green_wave",
+      "name": "Code-3 Ambulance Corridor",
+      "description": "Dispatches an ambulance from INT-04 to Hospital at INT-03 with green-wave preemption and V2V alerts."
+    }
+  ]
+}
