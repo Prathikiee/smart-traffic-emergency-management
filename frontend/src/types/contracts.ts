@@ -263,3 +263,32 @@ export interface WsMessage<T = Record<string, unknown>> {
   seq: number;
   payload: T;
 }
+
+export interface CameraSourceStatus {
+  source_id: string;
+  has_frame: boolean;
+  latest_frame_id: number | null;
+  last_updated: string | null;
+  frame_bytes_len: number;
+  active_viewers: number;
+}
+
+export interface IntersectionCameraStatus {
+  intersection_id: string;
+  intersection_name: string;
+  has_frame: boolean;
+  latest_source_id: string | null;
+  latest_frame_id: number | null;
+  stream_url: string;
+  ingest_url: string;
+  last_updated: string | null;
+  frame_bytes_len: number;
+  active_viewers: number;
+  sources: CameraSourceStatus[];
+}
+
+export interface CameraStatusResponse {
+  total_intersections: number;
+  active_cameras: number;
+  cameras: IntersectionCameraStatus[];
+}

@@ -1,5 +1,6 @@
 import type {
   AdaptiveTimingRecommendation,
+  CameraStatusResponse,
   CityTopology,
   DashboardSnapshot,
   EdgeWeight,
@@ -8,9 +9,14 @@ import type {
   HealthStatus,
   V2VMessage,
 } from "../types/contracts";
+import { parseCameraStatusResponse } from "../utils/cameraHelpers";
 
-async function fetchJson<T>(url: string, errorPrefix: string): Promise<T> {
-  const response = await fetch(url);
+async function fetchJson<T>(
+  url: string,
+  errorPrefix: string,
+  signal?: AbortSignal
+): Promise<T> {
+  const response = await fetch(url, { signal });
   if (!response.ok) {
     throw new Error(`${errorPrefix} (HTTP ${response.status})`);
   }
@@ -60,4 +66,15 @@ export function fetchV2VAlerts(limit = 50): Promise<V2VMessage[]> {
     `/api/v1/v2v/alerts?limit=${limit}`,
     "V2V alerts fetch failed"
   );
+}
+
+export async function fetchCameraStatus(
+  signal?: AbortSignal
+): Promise<CameraStatusResponse> {
+  const raw = await fetchJson<unknown>(
+    "/api/v1/camera/status",
+    "Camera status fetch failed",
+    signal
+  );
+  return parseCameraStatusResponse(raw);
 }

@@ -6,10 +6,12 @@ import {
   Map as MapIcon,
   Network,
   Radio,
+  Video,
 } from "lucide-react";
 
 export type NavSection =
   | "all"
+  | "cameras"
   | "overview"
   | "intersections"
   | "visualization"
@@ -26,6 +28,7 @@ interface SidebarProps {
 
 const NAV_ITEMS: { id: NavSection; label: string; icon: typeof LayoutDashboard }[] = [
   { id: "all", label: "Operations Center", icon: LayoutDashboard },
+  { id: "cameras", label: "Live Camera Feed", icon: Video },
   { id: "intersections", label: "Intersections (6)", icon: Network },
   { id: "visualization", label: "Traffic Map & Charts", icon: MapIcon },
   { id: "emergency", label: "Emergency & V2V", icon: AlertTriangle },

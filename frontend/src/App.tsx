@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AdaptiveSignalsPanel } from "./components/AdaptiveSignalsPanel";
+import { CameraFeed } from "./components/CameraFeed";
 import { EmergencyPanel } from "./components/EmergencyPanel";
 import { Header } from "./components/Header";
 import { IntersectionGrid } from "./components/IntersectionGrid";
@@ -427,6 +428,14 @@ export function App() {
               snapshot={snapshot}
               health={health}
               topologyCount={effectiveTopology?.intersections.length ?? 0}
+            />
+          )}
+
+          {(showAll || activeSection === "cameras") && (
+            <CameraFeed
+              topology={effectiveTopology}
+              intersections={orderedIntersections}
+              backendConnected={backendConnected}
             />
           )}
 

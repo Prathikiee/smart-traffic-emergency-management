@@ -58,22 +58,41 @@ Invoke-RestMethod http://127.0.0.1:8000/api/health
 ```
 Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
 
-### 4. Module-Specific Setup (Independent Workspaces)
-- **Pooja (`cv_module/`)**:
-  ```powershell
-  pip install -r .\cv_module\requirements.txt
-  python -m cv_module.src.runner --source 0 --intersection INT-01
-  ```
+### 4. Start the CV Telemetry & Annotated Video Publisher (Pooja)
+```powershell
+pip install -r .\cv_module\requirements.txt
+python -m cv_module.src.runner `
+  --source "traffic video/Surveillance Camera Footage.mp4" `
+  --intersection INT-01 `
+  --source-id cam-int01 `
+  --weights cv_module/models/yolo11n.pt `
+  --device cpu `
+  --backend-url http://127.0.0.1:8000 `
+  --publish-video `
+  --video-frame-every 2 `
+  --jpeg-quality 80
+```
+- `--publish-video` encodes YOLO-annotated frames (bounding boxes, class labels, tracking IDs, and confidence scores) and publishes them to `POST /api/v1/camera/frames/{intersection_id}` alongside `TrafficDensity` telemetry.
+
+### 5. Start the React Live Dashboard (Manvitha)
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+Open `http://localhost:5173` in your browser (Vite proxies `/api` and `/ws` to `http://localhost:8000`).
+
+#### Selecting a Live Camera Feed on the Dashboard
+1. Open the **LIVE CAMERA FEED** panel (visible on the Operations Center home view or via **Live Camera Feed** in the sidebar).
+2. Click an intersection pill (`INT-01` through `INT-06`) or select an intersection from the **Intersection** dropdown. Intersections actively receiving frames display a green indicator.
+3. Optionally pick a specific **Source** ID (or keep `Auto`) to stream `/api/v1/camera/stream/{intersection_id}` as live MJPEG video.
+4. Status badges reflect real stream availability (`LIVE`, `WAITING FOR CAMERA`, `DISCONNECTED`, or `ERROR`), along with the latest frame ID, byte size, and timestamp from `GET /api/v1/camera/status`. Use **Reconnect** / **Retry Stream** to re-establish an interrupted feed.
+
+### 6. Additional Module Setup
 - **Medha (`emergency_module/`)**:
   ```powershell
   pip install -r .\emergency_module\requirements.txt
   python -m emergency_module.src.runner --backend-url http://127.0.0.1:8000
-  ```
-- **Manvitha (`frontend/`)**:
-  ```powershell
-  cd frontend
-  npm install
-  npm run dev
   ```
 - **SUMO Simulation (`simulation/`, Optional)**:
   Install Eclipse SUMO for Windows, set `$env:SUMO_HOME`, and build the `.net.xml` network:
@@ -86,5 +105,11 @@ Interactive API documentation is available at `http://127.0.0.1:8000/docs`.
 
 ## Running Tests
 ```powershell
-python -m pytest -v
+# Backend & shared contract tests
+python -m pytest shared/tests backend/tests -v
+
+# Frontend camera feed & contract tests + production build
+cd frontend
+npm test
+npm run build
 ```
