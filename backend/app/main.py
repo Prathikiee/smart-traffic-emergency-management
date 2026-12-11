@@ -1,5 +1,6 @@
 """FastAPI application entrypoint for the Adaptive Traffic & Emergency Backend."""
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Query, WebSocket, WebSocketDisconnect
@@ -17,6 +18,7 @@ from .api import (
 )
 from .config import Settings, get_settings, load_topology
 from .services import AdaptiveSignalEngine, EmergencyDetector
+from .services.signal_engine import SignalSafetyConfig
 from .state import CameraFrameStore, TrafficStateStore
 from .ws import ConnectionManager
 
@@ -29,6 +31,13 @@ def _init_state(app: FastAPI, settings: Settings) -> None:
         cycle_sec=settings.default_cycle_sec,
         min_green_sec=settings.min_green_sec,
         max_green_sec=settings.max_green_sec,
+        safety_config=SignalSafetyConfig(
+            min_green_sec=float(settings.min_green_sec),
+            yellow_sec=settings.yellow_sec,
+            all_red_sec=settings.all_red_sec,
+            pedestrian_clearance_sec=settings.pedestrian_clearance_sec,
+            preemption_hold_sec=settings.preemption_hold_sec,
+        ),
     )
     app.state.emergency_detector = EmergencyDetector(
         topology=topology,
@@ -40,11 +49,44 @@ def _init_state(app: FastAPI, settings: Settings) -> None:
     app.state.ws_manager = ConnectionManager()
 
 
+async def _signal_transition_loop(app: FastAPI, tick_interval_sec: float) -> None:
+    """Advance signal safety clearances and broadcast changed signals."""
+    while True:
+        await asyncio.sleep(tick_interval_sec)
+        store: TrafficStateStore = app.state.store
+        signal_engine: AdaptiveSignalEngine = app.state.signal_engine
+        ws_manager: ConnectionManager = app.state.ws_manager
+        changed = await store.advance_signal_transitions(
+            elapsed_sec=tick_interval_sec,
+            signal_engine=signal_engine,
+        )
+        for sig in changed:
+            state = store.intersections.get(sig.intersection_id)
+            await ws_manager.broadcast(
+                WsEventType.SIGNAL_UPDATE,
+                {
+                    "signal": sig.model_dump(mode="json"),
+                    "recommendation": (
+                        state.latest_recommendation.model_dump(mode="json")
+                        if state and state.latest_recommendation
+                        else None
+                    ),
+                },
+            )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
     _init_state(app, settings)
-    yield
+    ticker_task = asyncio.create_task(
+        _signal_transition_loop(app, settings.signal_tick_interval_sec)
+    )
+    try:
+        yield
+    finally:
+        ticker_task.cancel()
+        await asyncio.gather(ticker_task, return_exceptions=True)
 
 
 def create_app() -> FastAPI:

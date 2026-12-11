@@ -298,6 +298,12 @@ def test_emergency_lifecycle_detected_active_resolved_and_ws_broadcast() -> None
             assert ws_active["event"] == "EMERGENCY_ALERT"
             assert ws_active["payload"]["lifecycle_state"] == "active"
 
+            ws_active_sig = ws.receive_json()
+            assert ws_active_sig["event"] == "SIGNAL_UPDATE"
+            assert ws_active_sig["payload"]["signal"]["intersection_id"] == "INT-02"
+            assert ws_active_sig["payload"]["signal"]["control_mode"] == "preempted"
+            assert ws_active_sig["payload"]["signal"]["target_approach_id"] == "INT-02_S"
+
             # 3. Transition active -> resolved
             r_resolve = client.post(
                 f"/api/v1/emergency/{alert_id}/resolve",
@@ -307,11 +313,17 @@ def test_emergency_lifecycle_detected_active_resolved_and_ws_broadcast() -> None
             assert r_resolve.json()["status"] == "resolved"
             assert r_resolve.json()["alert"]["status"] == "cleared"
             assert r_resolve.json()["alert"]["lifecycle_state"] == "resolved"
+            assert r_resolve.json()["released_intersections"] == ["INT-02"]
 
             ws_resolve = ws.receive_json()
             assert ws_resolve["event"] == "EMERGENCY_ALERT"
             assert ws_resolve["payload"]["status"] == "cleared"
             assert ws_resolve["payload"]["lifecycle_state"] == "resolved"
+
+            ws_resolve_sig = ws.receive_json()
+            assert ws_resolve_sig["event"] == "SIGNAL_UPDATE"
+            assert ws_resolve_sig["payload"]["signal"]["intersection_id"] == "INT-02"
+            assert ws_resolve_sig["payload"]["signal"]["control_mode"] == "adaptive"
 
         assert client.get("/api/v1/emergency/active").json()["vehicles"] == []
         history = client.get("/api/v1/emergency/history").json()

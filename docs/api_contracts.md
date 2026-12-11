@@ -136,6 +136,12 @@ Returns live `IntersectionLiveState` including current `SignalTiming`.
 ### `GET /api/v1/signals/recommendations`
 Returns the latest `AdaptiveTimingRecommendation` keyed by `intersection_id`.
 
+### `POST /api/v1/signals/preempt`
+Requests safe signal priority (`EmergencyPriorityRequest`) for an active emergency at a specific `intersection_id` and `approach_id`, enforcing minimum green, pedestrian clearance, yellow, and all-red clearance transitions.
+
+### `POST /api/v1/signals/advance` and `GET /api/v1/signals/preemptions`
+Advances safety transition timers deterministically (`SignalAdvanceRequest`) or inspects active preemptions, queued competing emergencies, and preemption audit history.
+
 ### `POST /api/v1/signals/{intersection_id}/override`
 Overrides an intersection's `SignalTiming` mode or active green phase.
 

@@ -1,17 +1,91 @@
-"""Adaptive signal timing recommendation calculator."""
+"""Adaptive signal timing recommendation calculator and safe preemption safety helpers."""
+
+from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import datetime
 
 from traffic_contracts import (
     AdaptiveTimingRecommendation,
+    ApproachConfig,
     ApproachDensity,
     Direction,
+    IntersectionConfig,
+    SignalColor,
     TrafficDensity,
 )
 
 
+@dataclass(frozen=True)
+class SignalSafetyConfig:
+    """Configured signal clearance and safety intervals (seconds)."""
+
+    min_green_sec: float = 15.0
+    yellow_sec: float = 3.0
+    all_red_sec: float = 2.0
+    pedestrian_clearance_sec: float = 4.0
+    preemption_hold_sec: float = 45.0
+
+
+@dataclass(frozen=True)
+class PriorityCandidate:
+    """Normalized signal priority request for deterministic multi-emergency arbitration."""
+
+    vehicle_id: str
+    alert_id: str | None
+    intersection_id: str
+    approach_id: str
+    target_phase_id: str
+    priority_level: int
+    confidence: float
+    requested_at: datetime
+    reason: str
+
+
+def phase_for_direction(direction: Direction) -> str:
+    """Map an approach compass direction to its non-conflicting phase group."""
+    return "NS" if direction in (Direction.N, Direction.S) else "EW"
+
+
+def colors_for_phase(phase_id: str, active_color: SignalColor) -> dict[Direction, SignalColor]:
+    """Build signal colors for ``phase_id``, guaranteeing conflicting directions stay RED."""
+    if active_color == SignalColor.RED:
+        return {
+            Direction.N: SignalColor.RED,
+            Direction.S: SignalColor.RED,
+            Direction.E: SignalColor.RED,
+            Direction.W: SignalColor.RED,
+        }
+
+    if phase_id == "NS":
+        return {
+            Direction.N: active_color,
+            Direction.S: active_color,
+            Direction.E: SignalColor.RED,
+            Direction.W: SignalColor.RED,
+        }
+    return {
+        Direction.N: SignalColor.RED,
+        Direction.S: SignalColor.RED,
+        Direction.E: active_color,
+        Direction.W: active_color,
+    }
+
+
+def has_conflicting_non_red(phase_colors: dict[Direction, SignalColor]) -> bool:
+    """Safety invariant check: returns True if both NS and EW are green/yellow simultaneously."""
+    ns_active = any(
+        phase_colors.get(d, SignalColor.RED) != SignalColor.RED for d in (Direction.N, Direction.S)
+    )
+    ew_active = any(
+        phase_colors.get(d, SignalColor.RED) != SignalColor.RED for d in (Direction.E, Direction.W)
+    )
+    return ns_active and ew_active
+
+
 class AdaptiveSignalEngine:
-    """Computes bounded proportional green-time splits from approach PCU demand."""
+    """Computes bounded proportional green-time splits and enforces safe preemption invariants."""
 
     def __init__(
         self,
@@ -19,10 +93,18 @@ class AdaptiveSignalEngine:
         min_green_sec: int = 15,
         max_green_sec: int = 45,
         clearance_per_phase_sec: int = 5,
+        safety_config: SignalSafetyConfig | None = None,
     ) -> None:
         self.cycle_sec = cycle_sec
         self.min_green_sec = min_green_sec
         self.max_green_sec = max_green_sec
+        self.safety = safety_config or SignalSafetyConfig(
+            min_green_sec=float(min_green_sec),
+            yellow_sec=3.0,
+            all_red_sec=2.0,
+            pedestrian_clearance_sec=4.0,
+            preemption_hold_sec=float(max_green_sec),
+        )
         self.effective_green_budget = max(
             2 * min_green_sec,
             cycle_sec - 2 * clearance_per_phase_sec,
@@ -78,3 +160,56 @@ class AdaptiveSignalEngine:
             approaches=telemetry.approaches,
             applied=applied,
         )
+
+    @staticmethod
+    def validate_priority_request(
+        intersection: IntersectionConfig,
+        approach_id: str | None,
+    ) -> tuple[bool, ApproachConfig | None, str]:
+        """Reject unassigned or invalid approaches before granting signal priority."""
+        if approach_id is None or not approach_id.strip():
+            return False, None, "unassigned_or_missing_approach"
+        normalized = approach_id.strip()
+        if normalized.lower() == "unassigned":
+            return False, None, "unassigned_approach"
+
+        matched = next(
+            (app for app in intersection.approaches if app.approach_id == normalized),
+            None,
+        )
+        if matched is None:
+            return False, None, f"invalid_approach_for_intersection:{normalized}"
+        return True, matched, "valid"
+
+    @staticmethod
+    def _rank_key(candidate: PriorityCandidate) -> tuple[int, datetime, float, str]:
+        """Deterministic arbitration key: lowest priority_level, earliest arrival, highest confidence."""
+        return (
+            candidate.priority_level,
+            candidate.requested_at,
+            -candidate.confidence,
+            candidate.vehicle_id,
+        )
+
+    @classmethod
+    def arbitrate_priority(
+        cls,
+        active: PriorityCandidate | None,
+        candidate: PriorityCandidate,
+    ) -> str:
+        """Decide how to handle ``candidate`` relative to an active holder at the intersection.
+
+        Returns one of: ``'grant'``, ``'duplicate'``, ``'compatible'``, ``'supersede'``, ``'queue'``.
+        """
+        if active is None:
+            return "grant"
+        if active.vehicle_id == candidate.vehicle_id:
+            if active.approach_id == candidate.approach_id:
+                return "duplicate"
+            if active.target_phase_id == candidate.target_phase_id:
+                return "duplicate"
+        if active.target_phase_id == candidate.target_phase_id:
+            return "compatible"
+        if cls._rank_key(candidate) < cls._rank_key(active):
+            return "supersede"
+        return "queue"

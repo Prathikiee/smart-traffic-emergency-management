@@ -111,11 +111,13 @@ async def ingest_emergency_telemetry(payload: EmergencyDispatchPayload, request:
     """Ingest emergency vehicle state, NetworkX route, and V2V alerts from emergency_module."""
     store = request.app.state.store
     ws_manager = request.app.state.ws_manager
+    signal_engine = request.app.state.signal_engine
 
-    preempted, released = await store.upsert_emergency(
+    preempted, released, preemption_results = await store.upsert_emergency(
         alert=payload.alert,
         route=payload.route,
         v2v_messages=payload.v2v_messages,
+        signal_engine=signal_engine,
     )
 
     await ws_manager.broadcast(WsEventType.EMERGENCY_ALERT, payload.alert.model_dump(mode="json"))
@@ -145,6 +147,7 @@ async def ingest_emergency_telemetry(payload: EmergencyDispatchPayload, request:
         "accepted": True,
         "preempted_intersections": preempted,
         "released_intersections": released,
+        "preemption_results": preemption_results,
         "alerts_broadcast": len(payload.v2v_messages),
     }
 
@@ -202,18 +205,39 @@ async def activate_emergency(
     request: Request,
     body: EmergencyLifecycleUpdate | None = None,
 ) -> EmergencyAlert:
-    """Transition an active emergency from ``detected`` to ``active`` (en_route)."""
+    """Transition an active emergency to ``active`` (en_route) and request signal priority."""
     store = request.app.state.store
     ws_manager = request.app.state.ws_manager
+    signal_engine = request.app.state.signal_engine
 
-    alert = await store.activate_emergency(identifier, reason=body.reason if body else None)
-    if alert is None:
+    activated = await store.activate_emergency(
+        identifier,
+        reason=body.reason if body else None,
+        signal_engine=signal_engine,
+    )
+    if activated is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Active emergency '{identifier}' not found",
         )
 
+    alert: EmergencyAlert = activated["alert"]
+    preempted_signal = activated["preempted_signal"]
+
     await ws_manager.broadcast(WsEventType.EMERGENCY_ALERT, alert.model_dump(mode="json"))
+    if preempted_signal is not None:
+        state = store.intersections.get(preempted_signal.intersection_id)
+        await ws_manager.broadcast(
+            WsEventType.SIGNAL_UPDATE,
+            {
+                "signal": preempted_signal.model_dump(mode="json"),
+                "recommendation": (
+                    state.latest_recommendation.model_dump(mode="json")
+                    if state and state.latest_recommendation
+                    else None
+                ),
+            },
+        )
     return alert
 
 
@@ -226,11 +250,13 @@ async def resolve_emergency(
     """Resolve an active emergency, release preempted signals, and notify dashboard clients."""
     store = request.app.state.store
     ws_manager = request.app.state.ws_manager
+    signal_engine = request.app.state.signal_engine
 
     resolved_alert, released = await store.resolve_emergency(
         identifier,
         status_value=EmergencyStatus.CLEARED,
-        reason=(body.reason if body and body.reason else "emergency_resolved"),
+        reason=(body.reason if body and body.reason else "restored_adaptive_after_preemption"),
+        signal_engine=signal_engine,
     )
     if resolved_alert is None:
         raise HTTPException(
@@ -266,11 +292,13 @@ async def clear_emergency(vehicle_id: str, request: Request) -> dict:
     """Clear an emergency vehicle and restore preempted intersections."""
     store = request.app.state.store
     ws_manager = request.app.state.ws_manager
+    signal_engine = request.app.state.signal_engine
 
     resolved_alert, released = await store.resolve_emergency(
         vehicle_id,
         status_value=EmergencyStatus.CLEARED,
-        reason="preemption_cleared",
+        reason="restored_adaptive_after_preemption",
+        signal_engine=signal_engine,
     )
     if resolved_alert is not None:
         await ws_manager.broadcast(WsEventType.EMERGENCY_ALERT, resolved_alert.model_dump(mode="json"))

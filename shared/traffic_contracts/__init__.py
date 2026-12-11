@@ -32,7 +32,10 @@ from .events import (
 )
 from .signal import (
     AdaptiveTimingRecommendation,
+    EmergencyPriorityRequest,
     PhaseTiming,
+    PreemptionAuditRecord,
+    SignalAdvanceRequest,
     SignalOverrideRequest,
     SignalTiming,
 )
@@ -67,6 +70,7 @@ __all__ = [
     "EmergencyAlert",
     "EmergencyDispatchPayload",
     "EmergencyLifecycleUpdate",
+    "EmergencyPriorityRequest",
     "EmergencyRoute",
     "EmergencyStatus",
     "EmergencyTriggerRequest",
@@ -75,7 +79,9 @@ __all__ = [
     "IntersectionConfig",
     "IntersectionLiveState",
     "PhaseTiming",
+    "PreemptionAuditRecord",
     "RoadEdgeConfig",
+    "SignalAdvanceRequest",
     "SignalColor",
     "SignalControlMode",
     "SignalOverrideRequest",

@@ -37,10 +37,15 @@ class Settings(BaseSettings):
         ]
     )
 
-    # Adaptive signal defaults
+    # Adaptive signal & safety transition defaults
     default_cycle_sec: int = 70
     min_green_sec: int = 15
     max_green_sec: int = 45
+    yellow_sec: float = 3.0
+    all_red_sec: float = 2.0
+    pedestrian_clearance_sec: float = 4.0
+    preemption_hold_sec: float = 45.0
+    signal_tick_interval_sec: float = 0.5
     ema_alpha: float = 0.4
 
     # CV emergency sighting validation & deduplication defaults

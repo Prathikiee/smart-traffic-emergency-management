@@ -48,8 +48,52 @@ class SignalTiming(BaseModel):
     cycle_length_sec: int = Field(default=70, ge=20, le=180)
     recommended_phases: list[PhaseTiming] = Field(default_factory=list)
     preempted_for_vehicle_id: str | None = None
+    target_approach_id: str | None = None
+    preemption_stage: str = "normal"
+    pedestrian_clearance_remaining_sec: float = Field(default=0.0, ge=0.0)
+    preemption_started_at: datetime | None = None
+    restored_from_preemption_at: datetime | None = None
     reason: str = "adaptive_cycle"
     updated_at: datetime = Field(default_factory=_utc_now)
+
+
+class PreemptionAuditRecord(BaseModel):
+    """Audit record capturing preemption reason, target approach, and restoration state."""
+
+    intersection_id: str
+    vehicle_id: str
+    alert_id: str | None = None
+    target_approach_id: str
+    target_phase_id: str
+    priority_level: int = Field(default=1, ge=1, le=5)
+    reason: str
+    stage: str
+    granted_at: datetime = Field(default_factory=_utc_now)
+    priority_green_at: datetime | None = None
+    restored_at: datetime | None = None
+    restoration_state: str = "active"
+
+
+class EmergencyPriorityRequest(BaseModel):
+    """Explicit signal priority request for an active emergency vehicle."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    vehicle_id: str
+    intersection_id: str
+    approach_id: str
+    alert_id: str | None = None
+    priority_level: int = Field(default=1, ge=1, le=5)
+    confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    reason: str = "emergency_priority_request"
+
+
+class SignalAdvanceRequest(BaseModel):
+    """Deterministic time advance request for signal phase and safety transitions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    elapsed_sec: float = Field(gt=0.0, le=120.0)
 
 
 class SignalOverrideRequest(BaseModel):
