@@ -277,6 +277,15 @@ Accepts a bundled `EmergencyDispatchPayload` (`EmergencyAlert`, `EmergencyRoute`
 ### `GET /api/v1/emergency/active`
 Returns active `EmergencyAlert` list and `EmergencyRoute` map.
 
+### `POST /api/v1/emergency/sightings`
+Accepts CV emergency vehicle sightings (`CVEmergencySightingRequest`), validates intersection/approach, confidence (`>= 0.65`), and freshness (`<= 30s`), suppresses duplicates per tracked vehicle, creates/updates `EmergencyAlert` in `detected` state, and broadcasts `EMERGENCY_ALERT`.
+
+### `GET /api/v1/emergency/history` and `GET /api/v1/emergency/{identifier}`
+Retrieves resolved emergency history or a single alert (by `vehicle_id` or `alert_id`) along with its `v2v_target_context` (`target_edge_ids`, `target_intersection_ids`).
+
+### `POST /api/v1/emergency/{identifier}/activate` and `POST /api/v1/emergency/{identifier}/resolve`
+Manages emergency lifecycle transitions (`detected` -> `active` (`en_route`) -> `resolved` (`cleared`)), releasing any preempted intersections and broadcasting `EMERGENCY_ALERT` and `SIGNAL_UPDATE` over `/ws/dashboard`.
+
 ### `POST /api/v1/emergency/{vehicle_id}/clear`
 Clears the active emergency and restores preempted intersections back to `adaptive` mode.
 

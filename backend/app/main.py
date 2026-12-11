@@ -16,7 +16,7 @@ from .api import (
     telemetry_router,
 )
 from .config import Settings, get_settings, load_topology
-from .services import AdaptiveSignalEngine
+from .services import AdaptiveSignalEngine, EmergencyDetector
 from .state import CameraFrameStore, TrafficStateStore
 from .ws import ConnectionManager
 
@@ -29,6 +29,13 @@ def _init_state(app: FastAPI, settings: Settings) -> None:
         cycle_sec=settings.default_cycle_sec,
         min_green_sec=settings.min_green_sec,
         max_green_sec=settings.max_green_sec,
+    )
+    app.state.emergency_detector = EmergencyDetector(
+        topology=topology,
+        min_confidence=settings.emergency_min_confidence,
+        max_sighting_age_sec=settings.emergency_max_sighting_age_sec,
+        max_future_skew_sec=settings.emergency_max_future_skew_sec,
+        untracked_cooldown_sec=settings.emergency_untracked_cooldown_sec,
     )
     app.state.ws_manager = ConnectionManager()
 

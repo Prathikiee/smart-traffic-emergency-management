@@ -27,9 +27,11 @@ from traffic_contracts import (
     SystemMetrics,
     TrafficDensity,
     V2VMessage,
+    VehicleDetection,
 )
 
 if TYPE_CHECKING:
+    from ..services.emergency_manager import EmergencyDetector
     from ..services.signal_engine import AdaptiveSignalEngine
 
 
@@ -67,6 +69,9 @@ class TrafficStateStore:
         }
         self.active_emergencies: dict[str, EmergencyAlert] = {}
         self.active_routes: dict[str, EmergencyRoute] = {}
+        self.resolved_emergencies: deque[EmergencyAlert] = deque(maxlen=50)
+        self._emergency_dedup_index: dict[str, str] = {}
+        self._untracked_last_seen: dict[str, tuple[str, datetime]] = {}
         self.recent_v2v_messages: deque[V2VMessage] = deque(maxlen=100)
 
         self._initialize_from_topology()
@@ -293,6 +298,208 @@ class TrafficStateStore:
 
             return state.signal.model_copy(deep=True)
 
+    def _find_active_vehicle_id(self, identifier: str) -> str | None:
+        if identifier in self.active_emergencies:
+            return identifier
+        for vid, alert in self.active_emergencies.items():
+            if alert.alert_id == identifier:
+                return vid
+        return None
+
+    def _cleanup_dedup_for_vehicle(self, vehicle_id: str) -> None:
+        stale_keys = [k for k, v in self._emergency_dedup_index.items() if v == vehicle_id]
+        for key in stale_keys:
+            self._emergency_dedup_index.pop(key, None)
+        stale_untracked = [k for k, (v, _) in self._untracked_last_seen.items() if v == vehicle_id]
+        for key in stale_untracked:
+            self._untracked_last_seen.pop(key, None)
+
+    def _release_preemptions_locked(self, vehicle_id: str, reason: str) -> list[str]:
+        released: list[str] = []
+        for int_id, state in self.intersections.items():
+            if state.signal.preempted_for_vehicle_id == vehicle_id:
+                state.signal.control_mode = SignalControlMode.ADAPTIVE
+                state.signal.preempted_for_vehicle_id = None
+                state.signal.reason = reason
+                state.signal.updated_at = _utc_now()
+                released.append(int_id)
+        return released
+
+    async def ingest_cv_emergency_sightings(
+        self,
+        *,
+        intersection_id: str,
+        source_id: str,
+        frame_id: int,
+        timestamp: datetime,
+        sightings: list[VehicleDetection],
+        emergency_detector: "EmergencyDetector",
+    ) -> dict:
+        """Validate, deduplicate, and persist CV emergency vehicle sightings."""
+        from ..services.emergency_manager import normalize_utc
+
+        async with self._lock:
+            created_alerts: list[EmergencyAlert] = []
+            updated_alerts: list[EmergencyAlert] = []
+            broadcast_alerts: list[EmergencyAlert] = []
+            ignored_sightings: list[dict] = []
+            duplicates_suppressed = 0
+            now = _utc_now()
+            sighting_ts = normalize_utc(timestamp)
+
+            for det in sightings:
+                validation = emergency_detector.validate_sighting(
+                    intersection_id=intersection_id,
+                    source_id=source_id,
+                    detection=det,
+                    timestamp=sighting_ts,
+                    now=now,
+                )
+                if not validation.valid:
+                    ignored_sightings.append(
+                        {
+                            "track_id": det.track_id,
+                            "vehicle_class": det.vehicle_class.value,
+                            "confidence": det.confidence,
+                            "reason": validation.reason,
+                        }
+                    )
+                    continue
+
+                dedup_key = emergency_detector.build_dedup_key(
+                    source_id=source_id,
+                    intersection_id=intersection_id,
+                    detection=det,
+                    resolved_approach_id=validation.approach_id,
+                )
+
+                existing_vid: str | None = None
+                if det.track_id is not None:
+                    candidate_vid = self._emergency_dedup_index.get(dedup_key)
+                    if candidate_vid and candidate_vid in self.active_emergencies:
+                        existing_vid = candidate_vid
+                else:
+                    untracked_entry = self._untracked_last_seen.get(dedup_key)
+                    if untracked_entry is not None:
+                        cand_vid, prev_ts = untracked_entry
+                        if (
+                            cand_vid in self.active_emergencies
+                            and (sighting_ts - prev_ts).total_seconds()
+                            <= emergency_detector.untracked_cooldown_sec
+                        ):
+                            existing_vid = cand_vid
+
+                if existing_vid is not None:
+                    existing = self.active_emergencies[existing_vid]
+                    approach_changed = (
+                        validation.approach_id is not None
+                        and validation.approach_id != existing.approach_id
+                    )
+                    existing.confidence = max(
+                        existing.confidence or 0.0,
+                        round(float(det.confidence), 4),
+                    )
+                    existing.timestamp = sighting_ts
+                    existing.frame_id = frame_id
+                    if validation.approach_id is not None:
+                        existing.approach_id = validation.approach_id
+                        existing.current_edge_id = validation.incoming_edge_id
+                    if validation.target_edge_ids:
+                        existing.target_edge_ids = list(validation.target_edge_ids)
+
+                    if det.track_id is None:
+                        self._untracked_last_seen[dedup_key] = (existing_vid, sighting_ts)
+
+                    duplicates_suppressed += 1
+                    copied = existing.model_copy(deep=True)
+                    updated_alerts.append(copied)
+                    if approach_changed:
+                        broadcast_alerts.append(copied)
+                else:
+                    new_alert = emergency_detector.build_alert_from_sighting(
+                        intersection_id=intersection_id,
+                        source_id=source_id,
+                        frame_id=frame_id,
+                        timestamp=sighting_ts,
+                        detection=det,
+                        validation=validation,
+                    )
+                    self.active_emergencies[new_alert.vehicle_id] = new_alert
+                    if det.track_id is not None:
+                        self._emergency_dedup_index[dedup_key] = new_alert.vehicle_id
+                    else:
+                        self._untracked_last_seen[dedup_key] = (new_alert.vehicle_id, sighting_ts)
+                    copied = new_alert.model_copy(deep=True)
+                    created_alerts.append(copied)
+                    broadcast_alerts.append(copied)
+
+            return {
+                "created_alerts": created_alerts,
+                "updated_alerts": updated_alerts,
+                "broadcast_alerts": broadcast_alerts,
+                "ignored_sightings": ignored_sightings,
+                "duplicates_suppressed": duplicates_suppressed,
+                "active_emergency_ids": list(self.active_emergencies.keys()),
+            }
+
+    async def activate_emergency(
+        self,
+        identifier: str,
+        reason: str | None = None,
+    ) -> EmergencyAlert | None:
+        """Transition an active emergency from ``detected`` to ``active`` (en_route)."""
+        async with self._lock:
+            vid = self._find_active_vehicle_id(identifier)
+            if vid is None:
+                return None
+            alert = self.active_emergencies[vid]
+            alert.status = EmergencyStatus.EN_ROUTE
+            alert.lifecycle_state = "active"
+            alert.timestamp = _utc_now()
+            if reason and alert.destination_node == "PENDING":
+                alert.detected_by = f"{alert.detected_by}:{reason}" if reason not in alert.detected_by else alert.detected_by
+            return alert.model_copy(deep=True)
+
+    async def resolve_emergency(
+        self,
+        identifier: str,
+        status_value: EmergencyStatus = EmergencyStatus.CLEARED,
+        reason: str = "preemption_cleared",
+    ) -> tuple[EmergencyAlert | None, list[str]]:
+        """Resolve an emergency event, archive it, and release preempted signals."""
+        async with self._lock:
+            vid = self._find_active_vehicle_id(identifier)
+            if vid is None:
+                # Still release any dangling preemption keyed by vehicle_id
+                released = self._release_preemptions_locked(identifier, reason=reason)
+                self._cleanup_dedup_for_vehicle(identifier)
+                return None, released
+
+            alert = self.active_emergencies.pop(vid)
+            self.active_routes.pop(vid, None)
+            self._cleanup_dedup_for_vehicle(vid)
+            alert.status = status_value
+            alert.lifecycle_state = "resolved"
+            alert.timestamp = _utc_now()
+            self.resolved_emergencies.appendleft(alert.model_copy(deep=True))
+            released = self._release_preemptions_locked(vid, reason=reason)
+            return alert.model_copy(deep=True), released
+
+    async def get_emergency(self, identifier: str) -> EmergencyAlert | None:
+        """Fetch an active or recently resolved emergency by vehicle_id or alert_id."""
+        async with self._lock:
+            vid = self._find_active_vehicle_id(identifier)
+            if vid is not None:
+                return self.active_emergencies[vid].model_copy(deep=True)
+            for resolved in self.resolved_emergencies:
+                if resolved.vehicle_id == identifier or resolved.alert_id == identifier:
+                    return resolved.model_copy(deep=True)
+            return None
+
+    async def get_resolved_emergencies(self, limit: int = 50) -> list[EmergencyAlert]:
+        async with self._lock:
+            return [a.model_copy(deep=True) for a in list(self.resolved_emergencies)[:limit]]
+
     async def upsert_emergency(
         self,
         alert: EmergencyAlert,
@@ -303,22 +510,27 @@ class TrafficStateStore:
 
         Returns ``(preempted_ids, released_ids)``.
         """
+        from ..services.emergency_manager import status_to_lifecycle
+
         async with self._lock:
             released_ids: list[str] = []
-            if alert.status in (EmergencyStatus.ARRIVED, EmergencyStatus.CLEARED):
-                self.active_emergencies.pop(alert.vehicle_id, None)
-                self.active_routes.pop(alert.vehicle_id, None)
-                for int_id, state in self.intersections.items():
-                    if state.signal.preempted_for_vehicle_id == alert.vehicle_id:
-                        state.signal.control_mode = SignalControlMode.ADAPTIVE
-                        state.signal.preempted_for_vehicle_id = None
-                        state.signal.reason = f"emergency_{alert.status.value}"
-                        state.signal.updated_at = _utc_now()
-                        released_ids.append(int_id)
+            stored_alert = alert.model_copy(deep=True)
+            if stored_alert.lifecycle_state is None:
+                stored_alert.lifecycle_state = status_to_lifecycle(stored_alert.status)
+
+            if stored_alert.status in (EmergencyStatus.ARRIVED, EmergencyStatus.CLEARED):
+                self.active_emergencies.pop(stored_alert.vehicle_id, None)
+                self.active_routes.pop(stored_alert.vehicle_id, None)
+                self._cleanup_dedup_for_vehicle(stored_alert.vehicle_id)
+                self.resolved_emergencies.appendleft(stored_alert.model_copy(deep=True))
+                released_ids = self._release_preemptions_locked(
+                    stored_alert.vehicle_id,
+                    reason=f"emergency_{stored_alert.status.value}",
+                )
             else:
-                self.active_emergencies[alert.vehicle_id] = alert
+                self.active_emergencies[stored_alert.vehicle_id] = stored_alert
                 if route is not None:
-                    self.active_routes[alert.vehicle_id] = route
+                    self.active_routes[stored_alert.vehicle_id] = route
 
             if v2v_messages:
                 for msg in v2v_messages:
@@ -326,7 +538,7 @@ class TrafficStateStore:
                 self.total_v2v_alerts_sent += len(v2v_messages)
 
             preempted_ids: list[str] = []
-            if route is not None and alert.status not in (
+            if route is not None and stored_alert.status not in (
                 EmergencyStatus.ARRIVED,
                 EmergencyStatus.CLEARED,
             ):
@@ -345,8 +557,8 @@ class TrafficStateStore:
                         Direction.E: SignalColor.RED if ns_green else SignalColor.GREEN,
                         Direction.W: SignalColor.RED if ns_green else SignalColor.GREEN,
                     }
-                    intersection_state.signal.preempted_for_vehicle_id = alert.vehicle_id
-                    intersection_state.signal.reason = f"emergency_preemption:{alert.vehicle_id}"
+                    intersection_state.signal.preempted_for_vehicle_id = stored_alert.vehicle_id
+                    intersection_state.signal.reason = f"emergency_preemption:{stored_alert.vehicle_id}"
                     intersection_state.signal.updated_at = _utc_now()
                     preempted_ids.append(junction.intersection_id)
 
@@ -354,18 +566,12 @@ class TrafficStateStore:
 
     async def clear_emergency(self, vehicle_id: str) -> list[str]:
         """Clear an emergency vehicle and restore affected preempted signals to adaptive mode."""
-        async with self._lock:
-            self.active_emergencies.pop(vehicle_id, None)
-            self.active_routes.pop(vehicle_id, None)
-            released: list[str] = []
-            for int_id, state in self.intersections.items():
-                if state.signal.preempted_for_vehicle_id == vehicle_id:
-                    state.signal.control_mode = SignalControlMode.ADAPTIVE
-                    state.signal.preempted_for_vehicle_id = None
-                    state.signal.reason = "preemption_cleared"
-                    state.signal.updated_at = _utc_now()
-                    released.append(int_id)
-            return released
+        _, released = await self.resolve_emergency(
+            vehicle_id,
+            status_value=EmergencyStatus.CLEARED,
+            reason="preemption_cleared",
+        )
+        return released
 
     async def add_v2v_messages(self, messages: list[V2VMessage]) -> int:
         """Append standalone V2V alerts into the bounded message feed."""

@@ -1,12 +1,14 @@
-"""Emergency alert, NetworkX route ingestion, preemption, and V2V feed routes."""
+"""Emergency alert, CV sighting ingestion, lifecycle, preemption, and V2V feed routes."""
 
 import uuid
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
 
 from traffic_contracts import (
+    CVEmergencySightingRequest,
     EmergencyAlert,
     EmergencyDispatchPayload,
+    EmergencyLifecycleUpdate,
     EmergencyStatus,
     EmergencyTriggerRequest,
     V2VMessage,
@@ -14,6 +16,7 @@ from traffic_contracts import (
 )
 
 router = APIRouter(prefix="/api/v1", tags=["Emergency & V2V"])
+HTTP_422_STATUS = getattr(status, "HTTP_422_UNPROCESSABLE_CONTENT", 422)
 
 
 @router.post(
@@ -25,6 +28,7 @@ async def dispatch_emergency(payload: EmergencyTriggerRequest, request: Request)
     """Register an emergency dispatch trigger from the UI or demo controller."""
     store = request.app.state.store
     ws_manager = request.app.state.ws_manager
+    emergency_detector = request.app.state.emergency_detector
 
     origin = store.intersections.get(payload.origin_node)
     destination = store.intersections.get(payload.destination_node)
@@ -45,11 +49,61 @@ async def dispatch_emergency(payload: EmergencyTriggerRequest, request: Request)
         destination_node=payload.destination_node,
         speed_mps=payload.speed_mps,
         detected_by="manual",
+        intersection_id=payload.origin_node,
+        lifecycle_state="active",
+        target_edge_ids=list(emergency_detector.resolve_target_edges(payload.origin_node)),
     )
     await store.upsert_emergency(alert=alert)
     await ws_manager.broadcast(WsEventType.EMERGENCY_ALERT, alert.model_dump(mode="json"))
 
     return EmergencyDispatchPayload(alert=alert, route=None, v2v_messages=[])
+
+
+@router.post("/emergency/sightings")
+async def ingest_cv_emergency_sightings(
+    payload: CVEmergencySightingRequest,
+    request: Request,
+) -> dict:
+    """Ingest and validate CV emergency sightings directly, suppressing duplicates."""
+    store = request.app.state.store
+    ws_manager = request.app.state.ws_manager
+    emergency_detector = request.app.state.emergency_detector
+
+    if payload.intersection_id not in store.intersections:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unknown intersection_id '{payload.intersection_id}'",
+        )
+
+    result = await store.ingest_cv_emergency_sightings(
+        intersection_id=payload.intersection_id,
+        source_id=payload.source_id,
+        frame_id=payload.frame_id,
+        timestamp=payload.timestamp,
+        sightings=payload.sightings,
+        emergency_detector=emergency_detector,
+    )
+
+    if not result["created_alerts"] and not result["updated_alerts"] and result["ignored_sightings"]:
+        raise HTTPException(
+            status_code=HTTP_422_STATUS,
+            detail={
+                "message": "No valid emergency sightings accepted.",
+                "ignored_sightings": result["ignored_sightings"],
+            },
+        )
+
+    for alert in result["broadcast_alerts"]:
+        await ws_manager.broadcast(WsEventType.EMERGENCY_ALERT, alert.model_dump(mode="json"))
+
+    return {
+        "accepted": True,
+        "created_alerts": [a.model_dump(mode="json") for a in result["created_alerts"]],
+        "updated_alerts": [a.model_dump(mode="json") for a in result["updated_alerts"]],
+        "duplicates_suppressed": result["duplicates_suppressed"],
+        "ignored_sightings": result["ignored_sightings"],
+        "active_emergency_ids": result["active_emergency_ids"],
+    }
 
 
 @router.post("/emergency/telemetry")
@@ -105,13 +159,122 @@ async def get_active_emergencies(request: Request) -> dict:
     }
 
 
+@router.get("/emergency/history")
+async def get_emergency_history(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=50),
+) -> list[EmergencyAlert]:
+    """Return recently resolved emergency events."""
+    store = request.app.state.store
+    return await store.get_resolved_emergencies(limit=limit)
+
+
+@router.get("/emergency/{identifier}")
+async def get_emergency_detail(identifier: str, request: Request) -> dict:
+    """Return a single active or resolved emergency alert plus V2V target context."""
+    store = request.app.state.store
+    emergency_detector = request.app.state.emergency_detector
+
+    alert = await store.get_emergency(identifier)
+    if alert is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Emergency '{identifier}' not found",
+        )
+
+    v2v_ctx = emergency_detector.build_v2v_target_context(alert)
+    return {
+        "alert": alert.model_dump(mode="json"),
+        "v2v_target_context": {
+            "alert_id": v2v_ctx.alert_id,
+            "vehicle_id": v2v_ctx.vehicle_id,
+            "intersection_id": v2v_ctx.intersection_id,
+            "approach_id": v2v_ctx.approach_id,
+            "target_edge_ids": list(v2v_ctx.target_edge_ids),
+            "target_intersection_ids": list(v2v_ctx.target_intersection_ids),
+        },
+    }
+
+
+@router.post("/emergency/{identifier}/activate")
+async def activate_emergency(
+    identifier: str,
+    request: Request,
+    body: EmergencyLifecycleUpdate | None = None,
+) -> EmergencyAlert:
+    """Transition an active emergency from ``detected`` to ``active`` (en_route)."""
+    store = request.app.state.store
+    ws_manager = request.app.state.ws_manager
+
+    alert = await store.activate_emergency(identifier, reason=body.reason if body else None)
+    if alert is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Active emergency '{identifier}' not found",
+        )
+
+    await ws_manager.broadcast(WsEventType.EMERGENCY_ALERT, alert.model_dump(mode="json"))
+    return alert
+
+
+@router.post("/emergency/{identifier}/resolve")
+async def resolve_emergency(
+    identifier: str,
+    request: Request,
+    body: EmergencyLifecycleUpdate | None = None,
+) -> dict:
+    """Resolve an active emergency, release preempted signals, and notify dashboard clients."""
+    store = request.app.state.store
+    ws_manager = request.app.state.ws_manager
+
+    resolved_alert, released = await store.resolve_emergency(
+        identifier,
+        status_value=EmergencyStatus.CLEARED,
+        reason=(body.reason if body and body.reason else "emergency_resolved"),
+    )
+    if resolved_alert is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Active emergency '{identifier}' not found",
+        )
+
+    await ws_manager.broadcast(WsEventType.EMERGENCY_ALERT, resolved_alert.model_dump(mode="json"))
+    for int_id in released:
+        state = store.intersections.get(int_id)
+        if state is not None:
+            await ws_manager.broadcast(
+                WsEventType.SIGNAL_UPDATE,
+                {
+                    "signal": state.signal.model_dump(mode="json"),
+                    "recommendation": (
+                        state.latest_recommendation.model_dump(mode="json")
+                        if state.latest_recommendation
+                        else None
+                    ),
+                },
+            )
+
+    return {
+        "alert": resolved_alert.model_dump(mode="json"),
+        "status": "resolved",
+        "released_intersections": released,
+    }
+
+
 @router.post("/emergency/{vehicle_id}/clear")
 async def clear_emergency(vehicle_id: str, request: Request) -> dict:
     """Clear an emergency vehicle and restore preempted intersections."""
     store = request.app.state.store
     ws_manager = request.app.state.ws_manager
 
-    released = await store.clear_emergency(vehicle_id)
+    resolved_alert, released = await store.resolve_emergency(
+        vehicle_id,
+        status_value=EmergencyStatus.CLEARED,
+        reason="preemption_cleared",
+    )
+    if resolved_alert is not None:
+        await ws_manager.broadcast(WsEventType.EMERGENCY_ALERT, resolved_alert.model_dump(mode="json"))
+
     for int_id in released:
         state = store.intersections.get(int_id)
         if state is not None:

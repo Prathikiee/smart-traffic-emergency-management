@@ -13,6 +13,7 @@ from .enums import (
     VehicleClass,
 )
 from .topology import GeoPoint
+from .telemetry import VehicleDetection
 
 
 def _utc_now() -> datetime:
@@ -54,6 +55,34 @@ class EmergencyAlert(BaseModel):
     priority_level: int = Field(default=1, ge=1, le=5)
     detected_by: str = "manual"
     timestamp: datetime = Field(default_factory=_utc_now)
+    track_id: int | None = None
+    intersection_id: str | None = None
+    approach_id: str | None = None
+    source_id: str | None = None
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    frame_id: int | None = Field(default=None, ge=0)
+    lifecycle_state: str | None = None
+    target_edge_ids: list[str] = Field(default_factory=list)
+
+
+class CVEmergencySightingRequest(BaseModel):
+    """Direct CV emergency sighting ingestion payload for emergency APIs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_id: str
+    intersection_id: str
+    frame_id: int = Field(default=0, ge=0)
+    timestamp: datetime = Field(default_factory=_utc_now)
+    sightings: list[VehicleDetection] = Field(min_length=1)
+
+
+class EmergencyLifecycleUpdate(BaseModel):
+    """Lifecycle transition request (activate or resolve) for an emergency event."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str | None = None
 
 
 class CorridorIntersectionETA(BaseModel):

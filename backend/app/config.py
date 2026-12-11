@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     max_green_sec: int = 45
     ema_alpha: float = 0.4
 
+    # CV emergency sighting validation & deduplication defaults
+    emergency_min_confidence: float = 0.65
+    emergency_max_sighting_age_sec: float = 30.0
+    emergency_max_future_skew_sec: float = 60.0
+    emergency_untracked_cooldown_sec: float = 10.0
+
 
 @lru_cache
 def get_settings() -> Settings:

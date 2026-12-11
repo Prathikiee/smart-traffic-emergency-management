@@ -1,10 +1,12 @@
 """Public exports for shared traffic & emergency Pydantic contracts."""
 
 from .emergency import (
+    CVEmergencySightingRequest,
     CorridorIntersectionETA,
     EdgeWeight,
     EmergencyAlert,
     EmergencyDispatchPayload,
+    EmergencyLifecycleUpdate,
     EmergencyRoute,
     EmergencyTriggerRequest,
     V2VMessage,
@@ -54,6 +56,7 @@ __all__ = [
     "ApproachConfig",
     "ApproachDensity",
     "BoundingBox",
+    "CVEmergencySightingRequest",
     "CityTopology",
     "CongestionLevel",
     "CorridorIntersectionETA",
@@ -63,6 +66,7 @@ __all__ = [
     "EdgeWeight",
     "EmergencyAlert",
     "EmergencyDispatchPayload",
+    "EmergencyLifecycleUpdate",
     "EmergencyRoute",
     "EmergencyStatus",
     "EmergencyTriggerRequest",

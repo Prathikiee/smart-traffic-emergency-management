@@ -2,7 +2,13 @@
 
 import httpx
 
-from traffic_contracts import EdgeWeight, EmergencyDispatchPayload, V2VMessage
+from traffic_contracts import (
+    CVEmergencySightingRequest,
+    EdgeWeight,
+    EmergencyDispatchPayload,
+    EmergencyLifecycleUpdate,
+    V2VMessage,
+)
 
 
 class EmergencyBackendClient:
@@ -10,7 +16,7 @@ class EmergencyBackendClient:
 
     def __init__(
         self,
-        backend_url: str = "http://localhost:8000",
+        backend_url: str = "http://127.0.0.1:8000",
         timeout_sec: float = 5.0,
         trust_env: bool = False,
     ) -> None:
@@ -23,6 +29,41 @@ class EmergencyBackendClient:
             resp = client.get(f"{self.base_url}/api/v1/network/weights")
             resp.raise_for_status()
             return {k: EdgeWeight.model_validate(v) for k, v in resp.json().items()}
+
+    def fetch_active_emergencies(self) -> dict:
+        with httpx.Client(timeout=self.timeout_sec, trust_env=self.trust_env) as client:
+            resp = client.get(f"{self.base_url}/api/v1/emergency/active")
+            resp.raise_for_status()
+            return resp.json()
+
+    def publish_cv_sightings(self, payload: CVEmergencySightingRequest) -> dict:
+        with httpx.Client(timeout=self.timeout_sec, trust_env=self.trust_env) as client:
+            resp = client.post(
+                f"{self.base_url}/api/v1/emergency/sightings",
+                json=payload.model_dump(mode="json"),
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    def activate_emergency(self, identifier: str, reason: str | None = None) -> dict:
+        body = EmergencyLifecycleUpdate(reason=reason).model_dump(mode="json")
+        with httpx.Client(timeout=self.timeout_sec, trust_env=self.trust_env) as client:
+            resp = client.post(
+                f"{self.base_url}/api/v1/emergency/{identifier}/activate",
+                json=body,
+            )
+            resp.raise_for_status()
+            return resp.json()
+
+    def resolve_emergency(self, identifier: str, reason: str | None = None) -> dict:
+        body = EmergencyLifecycleUpdate(reason=reason).model_dump(mode="json")
+        with httpx.Client(timeout=self.timeout_sec, trust_env=self.trust_env) as client:
+            resp = client.post(
+                f"{self.base_url}/api/v1/emergency/{identifier}/resolve",
+                json=body,
+            )
+            resp.raise_for_status()
+            return resp.json()
 
     def publish_emergency_telemetry(self, payload: EmergencyDispatchPayload) -> dict:
         with httpx.Client(timeout=self.timeout_sec, trust_env=self.trust_env) as client:

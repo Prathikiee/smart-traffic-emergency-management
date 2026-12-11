@@ -346,18 +346,23 @@ def test_cv_ingestion_broadcasts_density_and_signal_over_websocket() -> None:
             ev1 = ws.receive_json()
             ev2 = ws.receive_json()
             ev3 = ws.receive_json()
-            events = [ev1, ev2, ev3]
+            ev_emergency = ws.receive_json()
+            events = [ev1, ev2, ev3, ev_emergency]
             assert [e["event"] for e in events] == [
                 "SYSTEM_STATUS",
                 "DENSITY_UPDATE",
                 "SIGNAL_UPDATE",
+                "EMERGENCY_ALERT",
             ]
-            assert [e["seq"] for e in events] == [2, 3, 4]
+            assert [e["seq"] for e in events] == [2, 3, 4, 5]
             assert events[1]["payload"]["intersection_id"] == "INT-01"
             assert events[1]["payload"]["telemetry_source"] == "cv_live"
             assert events[1]["payload"]["total_detected_vehicles"] == 12
             assert events[1]["payload"]["mode"] == "hybrid"
             assert events[1]["payload"]["edge_weights"]["EDGE_02_01"]["density_score"] == 0.67
+            assert ev_emergency["payload"]["track_id"] == 55
+            assert ev_emergency["payload"]["intersection_id"] == "INT-01"
+            assert ev_emergency["payload"]["status"] == "detected"
 
             # Second CV intersection connecting later still emits SYSTEM_STATUS, DENSITY_UPDATE, SIGNAL_UPDATE
             resp2 = client.post(

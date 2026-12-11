@@ -199,8 +199,32 @@ async def ingest_cv_telemetry(
         },
     )
 
-    emergency_triggered = len(payload.emergency_sightings) > 0 or any(
-        a.emergency_detected for a in payload.approaches
+    emg_result = {
+        "created_alerts": [],
+        "updated_alerts": [],
+        "broadcast_alerts": [],
+        "ignored_sightings": [],
+        "duplicates_suppressed": 0,
+        "active_emergency_ids": [],
+    }
+    if payload.emergency_sightings:
+        emergency_detector = request.app.state.emergency_detector
+        emg_result = await store.ingest_cv_emergency_sightings(
+            intersection_id=payload.intersection_id,
+            source_id=payload.source_id,
+            frame_id=payload.frame_id,
+            timestamp=payload.timestamp,
+            sightings=payload.emergency_sightings,
+            emergency_detector=emergency_detector,
+        )
+        for alert in emg_result["broadcast_alerts"]:
+            await ws_manager.broadcast(
+                WsEventType.EMERGENCY_ALERT,
+                alert.model_dump(mode="json"),
+            )
+
+    emergency_triggered = (
+        len(emg_result["created_alerts"]) > 0 or len(emg_result["updated_alerts"]) > 0
     )
 
     return {
@@ -213,6 +237,10 @@ async def ingest_cv_telemetry(
         "congestion_level": live_state.congestion_level.value,
         "recommendation": recommendation.model_dump(mode="json") if recommendation else None,
         "emergency_triggered": emergency_triggered,
+        "emergency_alerts_created": len(emg_result["created_alerts"]),
+        "emergency_duplicates_suppressed": emg_result["duplicates_suppressed"],
+        "emergency_sightings_ignored": emg_result["ignored_sightings"],
+        "active_emergency_ids": emg_result["active_emergency_ids"],
     }
 
 
