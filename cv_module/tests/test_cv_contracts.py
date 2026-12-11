@@ -42,4 +42,4 @@ def test_cv_module_can_build_shared_telemetry_contract() -> None:
         emergency_sightings=[detection],
     )
     assert payload.emergency_sightings[0].is_emergency is True
-    assert VehicleDetectorStub().weights_path == "yolov8n.pt"
+    assert VehicleDetectorStub().weights_path == "cv_module/models/yolo11n.pt"

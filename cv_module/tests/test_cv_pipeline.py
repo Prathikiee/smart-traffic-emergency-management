@@ -85,6 +85,26 @@ def test_vehicle_class_mapping() -> None:
     assert map_yolo_class(class_name="TRUCK") == VehicleClass.TRUCK
 
 
+def test_detector_default_and_custom_weights_path(tmp_path: Path) -> None:
+    default_detector = YOLOVehicleDetector(yolo_cls=_FakeYOLO)
+    assert default_detector.weights_path == "cv_module/models/yolo11n.pt"
+    if Path("cv_module/models/yolo11n.pt").is_file():
+        assert default_detector.available is True
+    else:
+        assert default_detector.available is False
+        assert default_detector.unavailable_reason is not None
+        assert "cv_module/models/yolo11n.pt" in default_detector.unavailable_reason
+
+    custom_weights = tmp_path / "custom_yolo.pt"
+    custom_weights.write_bytes(b"fake-weights")
+    custom_detector = YOLOVehicleDetector(
+        weights_path=str(custom_weights),
+        yolo_cls=_FakeYOLO,
+    )
+    assert custom_detector.weights_path == str(custom_weights)
+    assert custom_detector.available is True
+
+
 def test_detector_output_structure_with_mock_yolo(tmp_path: Path) -> None:
     weights = tmp_path / "yolov8n.pt"
     weights.write_bytes(b"fake-weights")

@@ -36,6 +36,10 @@ CLASS_COLORS_BGR: dict[VehicleClass, tuple[int, int, int]] = {
 }
 
 
+DEFAULT_WEIGHTS_PATH = "cv_module/models/yolo11n.pt"
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
 class DetectorUnavailableError(RuntimeError):
     """Raised when inference is requested without a loaded model or valid weights."""
 
@@ -72,7 +76,7 @@ class YOLOVehicleDetector:
 
     def __init__(
         self,
-        weights_path: str = "yolov8n.pt",
+        weights_path: str = DEFAULT_WEIGHTS_PATH,
         conf_threshold: float = 0.35,
         device: str = "cpu",
         default_approach_id: str = "unassigned",
@@ -88,8 +92,18 @@ class YOLOVehicleDetector:
 
         self._load_model(yolo_cls=yolo_cls)
 
+    @staticmethod
+    def _resolve_weights_path(weights_path: str) -> Path:
+        candidate = Path(weights_path)
+        if candidate.is_absolute() or candidate.is_file():
+            return candidate
+        root_candidate = _PROJECT_ROOT / candidate
+        if root_candidate.is_file():
+            return root_candidate
+        return candidate
+
     def _load_model(self, yolo_cls: Any | None = None) -> None:
-        weights_file = Path(self.weights_path)
+        weights_file = self._resolve_weights_path(self.weights_path)
         if not weights_file.is_file():
             self.available = False
             self.unavailable_reason = f"Model weights not found: {self.weights_path}"
@@ -236,7 +250,11 @@ def draw_detections(
 class VehicleDetectorStub:
     """Legacy Phase 1 interface stub retained for backward compatibility."""
 
-    def __init__(self, weights_path: str = "yolov8n.pt", conf_threshold: float = 0.35) -> None:
+    def __init__(
+        self,
+        weights_path: str = DEFAULT_WEIGHTS_PATH,
+        conf_threshold: float = 0.35,
+    ) -> None:
         self.weights_path = weights_path
         self.conf_threshold = conf_threshold
 
