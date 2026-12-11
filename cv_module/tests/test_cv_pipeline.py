@@ -1,0 +1,323 @@
+"""Unit tests for the cv_module detection, tracking, density, and client pipeline."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+
+import httpx
+import numpy as np
+import pytest
+
+from cv_module.src.client import BackendTelemetryClient
+from cv_module.src.density import (
+    CameraROIConfig,
+    DensityEstimator,
+    LaneROI,
+    classify_density,
+    compute_density_percentage,
+    load_camera_rois,
+)
+from cv_module.src.detector import (
+    DetectorUnavailableError,
+    YOLOVehicleDetector,
+    draw_detections,
+    map_yolo_class,
+)
+from cv_module.src.runner import run_pipeline
+from cv_module.src.tracker import VehicleTracker
+from traffic_contracts import (
+    BoundingBox,
+    CongestionLevel,
+    Direction,
+    TrafficDensity,
+    VehicleClass,
+    VehicleDetection,
+)
+
+
+@dataclass
+class _FakeBoxes:
+    xyxy: np.ndarray
+    conf: np.ndarray
+    cls: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.cls)
+
+
+@dataclass
+class _FakeResult:
+    boxes: _FakeBoxes
+    names: dict[int, str]
+
+
+class _FakeYOLO:
+    names = {0: "person", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+
+    def __init__(self, weights_path: str) -> None:
+        self.weights_path = weights_path
+
+    def predict(self, source: np.ndarray, conf: float, device: str, verbose: bool) -> list[_FakeResult]:
+        # Frame is 200x100 (w=200, h=100). Include one 'person' (class 0) that must be filtered out.
+        boxes = _FakeBoxes(
+            xyxy=np.array(
+                [
+                    [20.0, 10.0, 60.0, 40.0],   # car
+                    [110.0, 40.0, 170.0, 60.0], # bus
+                    [5.0, 5.0, 15.0, 25.0],     # person -> ignored
+                ]
+            ),
+            conf=np.array([0.92, 0.85, 0.99]),
+            cls=np.array([2, 5, 0]),
+        )
+        return [_FakeResult(boxes=boxes, names=self.names)]
+
+
+def test_vehicle_class_mapping() -> None:
+    assert map_yolo_class(class_id=2) == VehicleClass.CAR
+    assert map_yolo_class(class_id=3) == VehicleClass.MOTORCYCLE
+    assert map_yolo_class(class_id=5) == VehicleClass.BUS
+    assert map_yolo_class(class_id=7) == VehicleClass.TRUCK
+    assert map_yolo_class(class_id=0, class_name="person") is None
+    assert map_yolo_class(class_name="Motorbike") == VehicleClass.MOTORCYCLE
+    assert map_yolo_class(class_name="TRUCK") == VehicleClass.TRUCK
+
+
+def test_detector_output_structure_with_mock_yolo(tmp_path: Path) -> None:
+    weights = tmp_path / "yolov8n.pt"
+    weights.write_bytes(b"fake-weights")
+
+    detector = YOLOVehicleDetector(
+        weights_path=str(weights),
+        conf_threshold=0.35,
+        device="cpu",
+        yolo_cls=_FakeYOLO,
+    )
+    assert detector.available is True
+
+    frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    detections = detector.detect_frame(frame)
+
+    assert len(detections) == 2
+    car_det, bus_det = detections
+    assert car_det.vehicle_class == VehicleClass.CAR
+    assert car_det.confidence == pytest.approx(0.92, abs=1e-4)
+    assert car_det.bbox is not None
+    assert car_det.bbox.x1 == pytest.approx(0.10)
+    assert car_det.bbox.y1 == pytest.approx(0.10)
+    assert car_det.bbox.x2 == pytest.approx(0.30)
+    assert car_det.bbox.y2 == pytest.approx(0.40)
+    assert bus_det.vehicle_class == VehicleClass.BUS
+
+
+def test_missing_model_weights_handled_gracefully(tmp_path: Path) -> None:
+    missing = tmp_path / "does_not_exist.pt"
+    detector = YOLOVehicleDetector(weights_path=str(missing))
+
+    assert detector.available is False
+    assert detector.unavailable_reason is not None
+    assert "not found" in detector.unavailable_reason.lower()
+
+    frame = np.zeros((64, 64, 3), dtype=np.uint8)
+    with pytest.raises(DetectorUnavailableError):
+        detector.detect_frame(frame)
+
+    exit_code = run_pipeline(source="0", weights_path=str(missing), dry_run=True)
+    assert exit_code == 1
+
+
+def test_tracking_id_consistency_and_no_double_counting() -> None:
+    tracker = VehicleTracker(iou_threshold=0.25, max_missed_frames=3)
+
+    frame1 = [
+        VehicleDetection(
+            vehicle_class=VehicleClass.CAR,
+            confidence=0.9,
+            approach_id="unassigned",
+            bbox=BoundingBox(x1=0.60, y1=0.40, x2=0.70, y2=0.50),
+        ),
+        VehicleDetection(
+            vehicle_class=VehicleClass.TRUCK,
+            confidence=0.88,
+            approach_id="unassigned",
+            bbox=BoundingBox(x1=0.40, y1=0.60, x2=0.52, y2=0.75),
+        ),
+    ]
+    frame2 = [
+        # Slightly shifted boxes for the same two vehicles
+        VehicleDetection(
+            vehicle_class=VehicleClass.CAR,
+            confidence=0.91,
+            approach_id="unassigned",
+            bbox=BoundingBox(x1=0.62, y1=0.41, x2=0.72, y2=0.51),
+        ),
+        VehicleDetection(
+            vehicle_class=VehicleClass.TRUCK,
+            confidence=0.86,
+            approach_id="unassigned",
+            bbox=BoundingBox(x1=0.41, y1=0.62, x2=0.53, y2=0.77),
+        ),
+    ]
+
+    tracked_1 = tracker.update(frame1)
+    tracked_2 = tracker.update(frame2)
+
+    assert tracked_1[0].track_id == tracked_2[0].track_id
+    assert tracked_1[1].track_id == tracked_2[1].track_id
+    assert tracked_1[0].track_id != tracked_1[1].track_id
+    assert tracker.total_unique_vehicles == 2
+    assert tracker.unique_counts_by_class() == {
+        VehicleClass.CAR: 1,
+        VehicleClass.TRUCK: 1,
+    }
+
+
+def test_lane_assignment_and_roi_config_loading() -> None:
+    roi_path = Path(__file__).resolve().parents[1] / "config" / "camera_rois.json"
+    configs = load_camera_rois(roi_path)
+    assert "cam-int01" in configs
+
+    estimator = DensityEstimator(camera_configs=configs)
+    detections = [
+        VehicleDetection(
+            track_id=1,
+            vehicle_class=VehicleClass.CAR,
+            confidence=0.9,
+            approach_id="unassigned",
+            bbox=BoundingBox(x1=0.60, y1=0.40, x2=0.70, y2=0.50),  # inside INT-01_E
+        ),
+        VehicleDetection(
+            track_id=2,
+            vehicle_class=VehicleClass.MOTORCYCLE,
+            confidence=0.85,
+            approach_id="unassigned",
+            bbox=BoundingBox(x1=0.45, y1=0.70, x2=0.55, y2=0.80),  # inside INT-01_S
+        ),
+        VehicleDetection(
+            track_id=3,
+            vehicle_class=VehicleClass.BUS,
+            confidence=0.80,
+            approach_id="unassigned",
+            bbox=BoundingBox(x1=0.05, y1=0.05, x2=0.15, y2=0.15),  # outside all ROIs
+        ),
+    ]
+
+    assigned = estimator.assign_lanes(detections, configs["cam-int01"].rois)
+    assert [d.approach_id for d in assigned] == ["INT-01_E", "INT-01_S", "unassigned"]
+
+
+def test_density_calculation_and_classification() -> None:
+    assert compute_density_percentage(3, 10) == pytest.approx(30.0)
+    assert compute_density_percentage(5, 10) == pytest.approx(50.0)
+    assert compute_density_percentage(9, 10) == pytest.approx(90.0)
+
+    assert classify_density(20.0) == CongestionLevel.LOW
+    assert classify_density(35.0) == CongestionLevel.MODERATE
+    assert classify_density(69.9) == CongestionLevel.MODERATE
+    assert classify_density(70.0) == CongestionLevel.HIGH
+
+    cam_cfg = CameraROIConfig(
+        source_id="cam-test",
+        intersection_id="INT-01",
+        rois=[
+            LaneROI(
+                approach_id="INT-01_E",
+                direction=Direction.E,
+                polygon_norm=[(0.5, 0.0), (1.0, 0.0), (1.0, 1.0), (0.5, 1.0)],
+                capacity=4,
+            ),
+        ],
+    )
+    estimator = DensityEstimator(camera_configs={"cam-test": cam_cfg})
+    detections = [
+        VehicleDetection(
+            track_id=i + 1,
+            vehicle_class=VehicleClass.CAR if i < 2 else VehicleClass.BUS,
+            confidence=0.9,
+            approach_id="unassigned",
+            bbox=BoundingBox(x1=0.60, y1=0.20, x2=0.70, y2=0.30),
+        )
+        for i in range(3)
+    ]
+
+    payload = estimator.aggregate(
+        source_id="cam-test",
+        intersection_id="INT-01",
+        detections=detections,
+        frame_id=5,
+        fps=10.0,
+    )
+    assert payload.intersection_id == "INT-01"
+    assert len(payload.approaches) == 1
+    app = payload.approaches[0]
+    # N_i = 3, C_i = 4 -> D_i = 75.0% -> HIGH, density_score = 0.75
+    assert app.total_vehicles == 3
+    assert app.density_score == pytest.approx(0.75)
+    assert app.congestion_level == CongestionLevel.HIGH
+    assert app.pcu_load == pytest.approx(4.5)  # 2 * 1.0 + 1 * 2.5
+    assert app.vehicle_counts == {VehicleClass.CAR: 2, VehicleClass.BUS: 1}
+
+
+def test_backend_client_payload_compatibility_and_retries() -> None:
+    attempts = 0
+    captured_payload: dict | None = None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts, captured_payload
+        attempts += 1
+        if attempts == 1:
+            raise httpx.ConnectError("transient failure", request=request)
+        captured_payload = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"accepted": True, "intersection_id": "INT-01"})
+
+    client = BackendTelemetryClient(
+        backend_url="http://localhost:8000",
+        max_retries=2,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    payload = TrafficDensity(
+        source_id="cam-int01",
+        intersection_id="INT-01",
+        frame_id=1,
+        fps=2.0,
+        approaches=[],
+        detections=[],
+    )
+    resp = client.send_density(payload)
+    assert attempts == 2
+    assert resp["accepted"] is True
+    assert captured_payload is not None
+    assert captured_payload["intersection_id"] == "INT-01"
+    assert "timestamp" in captured_payload
+
+    # Safe send should return None instead of raising when backend is unreachable
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("backend down", request=request)
+
+    failing_client = BackendTelemetryClient(
+        max_retries=1,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(failing_handler),
+    )
+    assert failing_client.send_density_safe(payload) is None
+
+
+def test_draw_detections_returns_annotated_copy() -> None:
+    frame = np.zeros((100, 100, 3), dtype=np.uint8)
+    dets = [
+        VehicleDetection(
+            track_id=4,
+            vehicle_class=VehicleClass.CAR,
+            confidence=0.95,
+            approach_id="INT-01_E",
+            bbox=BoundingBox(x1=0.2, y1=0.2, x2=0.6, y2=0.6),
+        )
+    ]
+    annotated = draw_detections(frame, dets)
+    assert annotated.shape == frame.shape
+    assert np.any(annotated != frame)
+    assert np.all(frame == 0)

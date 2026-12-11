@@ -1,18 +1,234 @@
-"""CLI placeholder entrypoint for cv_module."""
+"""CLI entrypoint and frame-processing pipeline for cv_module."""
+
+from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import logging
+from pathlib import Path
+import sys
+from typing import Any
+
+import cv2
+
+from cv_module.src.client import BackendTelemetryClient
+from cv_module.src.density import DEFAULT_APPROACH_CAPACITY, DensityEstimator
+from cv_module.src.detector import YOLOVehicleDetector, draw_detections
+from cv_module.src.tracker import VehicleTracker
+from traffic_contracts import TrafficDensity
+
+logger = logging.getLogger("cv_module.runner")
+
+DEFAULT_ROI_CONFIG = Path(__file__).resolve().parents[1] / "config" / "camera_rois.json"
+
+
+def _parse_video_source(source: str) -> int | str:
+    """Convert numeric strings (e.g. '0') to webcam index; keep file/URL strings as-is."""
+    if source.isdigit():
+        return int(source)
+    return source
+
+
+def process_frame(
+    frame: Any,
+    detector: YOLOVehicleDetector,
+    tracker: VehicleTracker,
+    estimator: DensityEstimator,
+    source_id: str,
+    intersection_id: str,
+    frame_id: int,
+    fps: float,
+) -> TrafficDensity:
+    """Run detect -> track -> ROI density aggregation on a single BGR frame."""
+    raw_detections = detector.detect_frame(frame)
+    tracked_detections = tracker.update(raw_detections)
+    return estimator.aggregate(
+        source_id=source_id,
+        intersection_id=intersection_id,
+        detections=tracked_detections,
+        frame_id=frame_id,
+        fps=fps,
+        timestamp=datetime.now(timezone.utc),
+    )
+
+
+def run_pipeline(
+    source: str,
+    intersection_id: str = "INT-01",
+    source_id: str = "cam-int01",
+    rois_path: str | Path = DEFAULT_ROI_CONFIG,
+    weights_path: str = "yolov8n.pt",
+    conf_threshold: float = 0.35,
+    device: str = "cpu",
+    default_capacity: int = DEFAULT_APPROACH_CAPACITY,
+    backend_url: str = "http://localhost:8000",
+    sample_every: int = 1,
+    max_frames: int | None = None,
+    display: bool = False,
+    output_video: str | None = None,
+    dry_run: bool = False,
+) -> int:
+    """Execute the end-to-end CV detection, tracking, density, and telemetry pipeline."""
+    detector = YOLOVehicleDetector(
+        weights_path=weights_path,
+        conf_threshold=conf_threshold,
+        device=device,
+    )
+    if not detector.available:
+        logger.error("Cannot start CV pipeline: %s", detector.unavailable_reason)
+        return 1
+
+    parsed_source = _parse_video_source(source)
+    if isinstance(parsed_source, str) and "://" not in parsed_source and not Path(parsed_source).is_file():
+        logger.error("Video source file not found: %s", parsed_source)
+        return 1
+
+    cap = cv2.VideoCapture(parsed_source)
+    if not cap.isOpened():
+        logger.error("Failed to open video/camera source: %s", source)
+        return 1
+
+    estimator = DensityEstimator.from_config_file(rois_path, default_capacity=default_capacity)
+    tracker = VehicleTracker()
+    client = None if dry_run else BackendTelemetryClient(backend_url=backend_url)
+
+    cam_cfg = estimator.resolve_camera_config(source_id=source_id, intersection_id=intersection_id)
+    rois_raw = (
+        [
+            {"approach_id": r.approach_id, "polygon_norm": r.polygon_norm}
+            for r in cam_cfg.rois
+        ]
+        if cam_cfg is not None
+        else []
+    )
+
+    video_fps = cap.get(cv2.CAP_PROP_FPS)
+    effective_fps = video_fps if video_fps and video_fps > 0 else 10.0
+
+    writer: cv2.VideoWriter | None = None
+    frame_idx = 0
+    processed_count = 0
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                break
+
+            frame_idx += 1
+            if sample_every > 1 and (frame_idx - 1) % sample_every != 0:
+                continue
+
+            payload = process_frame(
+                frame=frame,
+                detector=detector,
+                tracker=tracker,
+                estimator=estimator,
+                source_id=source_id,
+                intersection_id=intersection_id,
+                frame_id=frame_idx,
+                fps=effective_fps / max(1, sample_every),
+            )
+            processed_count += 1
+
+            summary_parts = [
+                f"{app.approach_id}: {app.total_vehicles} ({app.congestion_level.value}, score={app.density_score:.2f})"
+                for app in payload.approaches
+            ]
+            logger.info(
+                "frame=%d intersection=%s detections=%d unique_total=%d | %s",
+                frame_idx,
+                intersection_id,
+                len(payload.detections),
+                tracker.total_unique_vehicles,
+                ", ".join(summary_parts) if summary_parts else "no ROIs configured",
+            )
+
+            if client is not None:
+                client.send_density_safe(payload)
+
+            if display or output_video:
+                annotated = draw_detections(frame, payload.detections, rois=rois_raw)
+                if output_video:
+                    if writer is None:
+                        h, w = annotated.shape[:2]
+                        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+                        writer = cv2.VideoWriter(output_video, fourcc, effective_fps, (w, h))
+                    writer.write(annotated)
+                if display:
+                    cv2.imshow(f"CV Traffic Monitor - {intersection_id}", annotated)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        break
+
+            if max_frames is not None and processed_count >= max_frames:
+                break
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.release()
+        if display:
+            cv2.destroyAllWindows()
+
+    logger.info(
+        "Pipeline finished. processed_frames=%d unique_vehicles=%d unique_by_class=%s",
+        processed_count,
+        tracker.total_unique_vehicles,
+        estimator.get_unique_counts()["by_class"],
+    )
+    return 0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="CV Vehicle Detection & Traffic Density Runner")
+    parser.add_argument("--source", default="0", help="Video file path, RTSP URL, or webcam index")
+    parser.add_argument("--intersection", default="INT-01", help="Target canonical intersection ID")
+    parser.add_argument("--source-id", default="cam-int01", help="Camera source ID in ROI config")
+    parser.add_argument("--rois", default=str(DEFAULT_ROI_CONFIG), help="Path to camera_rois.json")
+    parser.add_argument("--weights", default="yolov8n.pt", help="Path to YOLO model weights")
+    parser.add_argument("--conf", type=float, default=0.35, help="Detection confidence threshold")
+    parser.add_argument("--device", default="cpu", help="Inference device ('cpu' or CUDA device)")
+    parser.add_argument(
+        "--capacity",
+        type=int,
+        default=DEFAULT_APPROACH_CAPACITY,
+        help="Default road capacity C_i when not specified per ROI",
+    )
+    parser.add_argument("--backend-url", default="http://localhost:8000", help="FastAPI base URL")
+    parser.add_argument("--sample-every", type=int, default=1, help="Process every Nth frame")
+    parser.add_argument("--max-frames", type=int, default=None, help="Stop after N processed frames")
+    parser.add_argument("--display", action="store_true", help="Display annotated OpenCV window")
+    parser.add_argument("--output-video", default=None, help="Optional path to save annotated MP4")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run detection and density estimation without posting to backend",
+    )
+    return parser
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="CV Traffic Density Runner (Scaffold)")
-    parser.add_argument("--source", default="0", help="Video file path, RTSP URL, or camera index")
-    parser.add_argument("--intersection", default="INT-01", help="Target canonical intersection ID")
-    parser.add_argument("--backend-url", default="http://localhost:8000", help="FastAPI base URL")
-    args = parser.parse_args()
-    print(
-        f"[cv_module] Scaffold ready. source={args.source}, "
-        f"intersection={args.intersection}, backend={args.backend_url}"
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     )
+    args = build_arg_parser().parse_args()
+    exit_code = run_pipeline(
+        source=args.source,
+        intersection_id=args.intersection,
+        source_id=args.source_id,
+        rois_path=args.rois,
+        weights_path=args.weights,
+        conf_threshold=args.conf,
+        device=args.device,
+        default_capacity=args.capacity,
+        backend_url=args.backend_url,
+        sample_every=args.sample_every,
+        max_frames=args.max_frames,
+        display=args.display,
+        output_video=args.output_video,
+        dry_run=args.dry_run,
+    )
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":
