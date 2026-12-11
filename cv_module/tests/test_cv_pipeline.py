@@ -27,6 +27,7 @@ from cv_module.src.detector import (
     encode_frame_jpeg,
     map_yolo_class,
 )
+from cv_module.src.emergency import EmergencyVehicleDetector, score_ambulance_visual_cues
 from cv_module.src.multi_runner import (
     DEFAULT_MULTI_CAMERA_CONFIG,
     CameraFeedConfig,
@@ -667,3 +668,149 @@ def test_multi_runner_rejects_duplicates_and_builds_isolated_commands(tmp_path: 
     assert "--source-id" in cmd and "cam-int03" in cmd
     assert "--publish-video" in cmd
     assert "--max-frames" in cmd and "10" in cmd
+
+
+def _make_synthetic_ambulance_frame() -> np.ndarray:
+    """Create a 100x200 BGR frame with a white-bodied vehicle + blue beacon + red/yellow livery."""
+    frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    # Vehicle box at [100..180, 20..80] (normalized x1=0.50, y1=0.20, x2=0.90, y2=0.80)
+    frame[20:80, 100:180] = (235, 235, 235)  # white body (BGR)
+    # Bright blue emergency lightbar in top 25% of vehicle crop (y=22..32)
+    frame[22:32, 120:160] = (255, 60, 0)  # saturated bright blue (BGR)
+    # High-visibility red livery stripe in body band (y=45..60)
+    frame[45:60, 110:170] = (20, 20, 235)  # saturated red (BGR)
+    return frame
+
+
+def test_emergency_positive_and_negative_white_van_rejection() -> None:
+    emg_detector = EmergencyVehicleDetector(conf_threshold=0.65)
+
+    # Positive: ambulance with beacon + livery + white body
+    amb_frame = _make_synthetic_ambulance_frame()
+    amb_det = VehicleDetection(
+        track_id=10,
+        vehicle_class=VehicleClass.CAR,
+        confidence=0.88,
+        approach_id="INT-03_S",
+        bbox=BoundingBox(x1=0.50, y1=0.20, x2=0.90, y2=0.80),
+    )
+    updated, new_emg, sightings = emg_detector.evaluate_detections(
+        frame=amb_frame,
+        detections=[amb_det],
+        source_id="cam-int03",
+        intersection_id="INT-03",
+        frame_id=1,
+    )
+    assert updated[0].is_emergency is True
+    assert updated[0].vehicle_class == VehicleClass.AMBULANCE
+    assert len(new_emg) == 1
+    assert len(sightings) == 1
+    s = sightings[0]
+    assert s.track_id == 10
+    assert s.intersection_id == "INT-03"
+    assert s.approach_id == "INT-03_S"
+    assert s.source_id == "cam-int03"
+    assert s.frame_id == 1
+    assert s.confidence >= 0.65
+    assert s.vehicle_type == VehicleClass.AMBULANCE
+    assert s.is_emergency is True
+
+    # Negative: plain white van/car must NOT be classified as an ambulance
+    white_van_frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    white_van_frame[20:80, 100:180] = (240, 240, 240)
+    score, cues = score_ambulance_visual_cues(white_van_frame[20:80, 100:180])
+    assert cues["beacon"] == 0.0
+    assert cues["livery"] == 0.0
+    assert score < 0.65
+
+    van_det = VehicleDetection(
+        track_id=11,
+        vehicle_class=VehicleClass.TRUCK,
+        confidence=0.90,
+        approach_id="INT-03_S",
+        bbox=BoundingBox(x1=0.50, y1=0.20, x2=0.90, y2=0.80),
+    )
+    updated_van, new_emg_van, sightings_van = emg_detector.evaluate_detections(
+        frame=white_van_frame,
+        detections=[van_det],
+        source_id="cam-int03",
+        intersection_id="INT-03",
+        frame_id=2,
+    )
+    assert updated_van[0].is_emergency is False
+    assert updated_van[0].vehicle_class == VehicleClass.TRUCK
+    assert new_emg_van == []
+    assert sightings_van == []
+
+
+def test_emergency_confidence_threshold_and_duplicate_suppression() -> None:
+    # Partial-cue ambulance frame: white body + small blue beacon + small red stripe (< 0.95 score)
+    partial_frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    partial_frame[20:80, 100:180] = (235, 235, 235)
+    partial_frame[22:26, 130:140] = (255, 60, 0)  # small blue beacon
+    partial_frame[45:49, 120:150] = (20, 20, 235)  # thin red livery stripe
+
+    det = VehicleDetection(
+        track_id=42,
+        vehicle_class=VehicleClass.CAR,
+        confidence=0.85,
+        approach_id="INT-04_E",
+        bbox=BoundingBox(x1=0.50, y1=0.20, x2=0.90, y2=0.80),
+    )
+
+    # High threshold (0.95) suppresses partial visual cue detection
+    strict_detector = EmergencyVehicleDetector(conf_threshold=0.95)
+    upd_strict, emg_strict, _ = strict_detector.evaluate_detections(
+        frame=partial_frame,
+        detections=[det],
+        source_id="cam-int04",
+        intersection_id="INT-04",
+        frame_id=1,
+    )
+    assert upd_strict[0].is_emergency is False
+    assert emg_strict == []
+
+    # Lower threshold emits once for track_id=42, then suppresses duplicates on frame 2
+    amb_frame = _make_synthetic_ambulance_frame()
+    normal_detector = EmergencyVehicleDetector(conf_threshold=0.65)
+    _, emg_1, sightings_1 = normal_detector.evaluate_detections(
+        frame=amb_frame,
+        detections=[det],
+        source_id="cam-int04",
+        intersection_id="INT-04",
+        frame_id=1,
+    )
+    upd_2, emg_2, sightings_2 = normal_detector.evaluate_detections(
+        frame=amb_frame,
+        detections=[det],
+        source_id="cam-int04",
+        intersection_id="INT-04",
+        frame_id=2,
+    )
+    assert len(emg_1) == 1 and len(sightings_1) == 1
+    assert upd_2[0].is_emergency is True
+    assert emg_2 == [] and sightings_2 == []
+
+
+def test_emergency_missing_approach_handled_safely() -> None:
+    amb_frame = _make_synthetic_ambulance_frame()
+    det = VehicleDetection(
+        track_id=77,
+        vehicle_class=VehicleClass.CAR,
+        confidence=0.85,
+        approach_id="unassigned",
+        bbox=BoundingBox(x1=0.50, y1=0.20, x2=0.90, y2=0.80),
+    )
+    emg_detector = EmergencyVehicleDetector(conf_threshold=0.65)
+    updated, new_emg, sightings = emg_detector.evaluate_detections(
+        frame=amb_frame,
+        detections=[det],
+        source_id="cam-int04",
+        intersection_id="INT-04",
+        frame_id=5,
+    )
+    assert updated[0].approach_id == "unassigned"
+    assert len(new_emg) == 1
+    assert sightings[0].approach_id is None
+    assert sightings[0].intersection_id == "INT-04"
+    assert sightings[0].source_id == "cam-int04"

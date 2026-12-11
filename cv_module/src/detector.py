@@ -25,6 +25,9 @@ NAME_VEHICLE_CLASS_MAP: dict[str, VehicleClass] = {
     "motorbike": VehicleClass.MOTORCYCLE,
     "bus": VehicleClass.BUS,
     "truck": VehicleClass.TRUCK,
+    "ambulance": VehicleClass.AMBULANCE,
+    "fire_truck": VehicleClass.FIRE_TRUCK,
+    "police": VehicleClass.POLICE,
 }
 
 # Distinct BGR colors per vehicle class for OpenCV visualization.
@@ -33,6 +36,9 @@ CLASS_COLORS_BGR: dict[VehicleClass, tuple[int, int, int]] = {
     VehicleClass.MOTORCYCLE: (255, 190, 40),
     VehicleClass.BUS: (40, 140, 255),
     VehicleClass.TRUCK: (60, 80, 235),
+    VehicleClass.AMBULANCE: (0, 0, 255),
+    VehicleClass.FIRE_TRUCK: (0, 40, 255),
+    VehicleClass.POLICE: (255, 80, 40),
 }
 
 
@@ -229,11 +235,12 @@ def draw_detections(
         y1 = int(det.bbox.y1 * height)
         x2 = int(det.bbox.x2 * width)
         y2 = int(det.bbox.y2 * height)
-        color = CLASS_COLORS_BGR.get(det.vehicle_class, (200, 200, 200))
+        color = (0, 0, 255) if det.is_emergency else CLASS_COLORS_BGR.get(det.vehicle_class, (200, 200, 200))
 
-        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 2)
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, 3 if det.is_emergency else 2)
         id_part = f" #{det.track_id}" if det.track_id is not None else ""
-        label = f"{det.vehicle_class.value}{id_part} {det.confidence:.2f}"
+        emg_tag = " [EMERGENCY]" if det.is_emergency else ""
+        label = f"{det.vehicle_class.value}{id_part} {det.confidence:.2f}{emg_tag}"
         cv2.putText(
             annotated,
             label,

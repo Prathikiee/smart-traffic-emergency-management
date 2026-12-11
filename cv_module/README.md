@@ -4,6 +4,7 @@ This module implements CPU-friendly vehicle detection, persistent multi-object t
 
 ## Features
 - **Vehicle Detection (`src/detector.py`)**: Ultralytics YOLO + OpenCV inference for `car`, `bus`, `truck`, and `motorcycle`, with bounding-box/label/confidence rendering and graceful handling of missing model weights.
+- **Emergency Vehicle Detection (`src/emergency.py`)**: Multi-cue ambulance visual detector (emergency roof beacon/lightbar + high-visibility livery contrast, rejecting plain white vans) with configurable `--emergency-conf`, optional fine-tuned `--emergency-weights`, and per-`track_id` duplicate suppression. Note: standard COCO `yolo11n.pt` does not include an `ambulance` class; for production-grade accuracy across diverse lighting/angles, provide fine-tuned emergency weights via `--emergency-weights`.
 - **Vehicle Tracking (`src/tracker.py`)**: Persistent `track_id` assignment across frames using IoU + centroid matching to prevent double-counting the same vehicle across frames.
 - **Lane-Wise Monitoring & Density Estimation (`src/density.py`)**: Polygon ROI assignment driven by `config/camera_rois.json` (no hardcoded camera geometry), per-lane/per-intersection/per-class totals, and timestamped `TrafficDensity` payloads.
 - **Backend Integration (`src/client.py`)**: Publishes `TrafficDensity` to `POST /api/v1/telemetry/cv` using shared Pydantic contracts (`shared/traffic_contracts`) with safe retries and connection-failure handling.

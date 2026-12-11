@@ -19,6 +19,7 @@ from cv_module.src.detector import (
     draw_detections,
     encode_frame_jpeg,
 )
+from cv_module.src.emergency import EmergencyVehicleDetector
 from cv_module.src.tracker import VehicleTracker
 from traffic_contracts import TrafficDensity
 
@@ -43,17 +44,55 @@ def process_frame(
     intersection_id: str,
     frame_id: int,
     fps: float,
+    emergency_detector: EmergencyVehicleDetector | None = None,
 ) -> TrafficDensity:
-    """Run detect -> track -> ROI density aggregation on a single BGR frame."""
+    """Run detect -> track -> ROI density aggregation -> emergency check on a single BGR frame."""
+    ts = datetime.now(timezone.utc)
     raw_detections = detector.detect_frame(frame)
     tracked_detections = tracker.update(raw_detections)
-    return estimator.aggregate(
+    payload = estimator.aggregate(
         source_id=source_id,
         intersection_id=intersection_id,
         detections=tracked_detections,
         frame_id=frame_id,
         fps=fps,
-        timestamp=datetime.now(timezone.utc),
+        timestamp=ts,
+    )
+    if emergency_detector is None:
+        return payload
+
+    updated_dets, new_emg_dets, new_sightings = emergency_detector.evaluate_detections(
+        frame=frame,
+        detections=payload.detections,
+        source_id=source_id,
+        intersection_id=intersection_id,
+        frame_id=frame_id,
+        timestamp=payload.timestamp,
+    )
+    for sighting in new_sightings:
+        logger.warning(
+            "[%s|%s] EMERGENCY SIGHTING: type=%s track_id=%s approach=%s frame=%d conf=%.2f ts=%s",
+            sighting.source_id,
+            sighting.intersection_id,
+            sighting.vehicle_type.value,
+            sighting.track_id,
+            sighting.approach_id or "unknown",
+            sighting.frame_id,
+            sighting.confidence,
+            sighting.timestamp.isoformat(),
+        )
+
+    emg_approaches = {d.approach_id for d in updated_dets if d.is_emergency}
+    updated_approaches = [
+        app.model_copy(update={"emergency_detected": app.approach_id in emg_approaches})
+        for app in payload.approaches
+    ]
+    return payload.model_copy(
+        update={
+            "detections": updated_dets,
+            "approaches": updated_approaches,
+            "emergency_sightings": new_emg_dets,
+        }
     )
 
 
@@ -75,8 +114,12 @@ def run_pipeline(
     publish_video: bool = False,
     video_frame_every: int = 2,
     jpeg_quality: int = 80,
+    emergency_conf_threshold: float = 0.65,
+    emergency_weights_path: str | None = None,
+    enable_emergency_detection: bool = True,
     client: BackendTelemetryClient | None = None,
     detector: YOLOVehicleDetector | None = None,
+    emergency_detector: EmergencyVehicleDetector | None = None,
 ) -> int:
     """Execute the end-to-end CV detection, tracking, density, and telemetry pipeline."""
     if detector is None:
@@ -101,6 +144,12 @@ def run_pipeline(
 
     estimator = DensityEstimator.from_config_file(rois_path, default_capacity=default_capacity)
     tracker = VehicleTracker()
+    if enable_emergency_detection and emergency_detector is None:
+        emergency_detector = EmergencyVehicleDetector(
+            conf_threshold=emergency_conf_threshold,
+            emergency_weights_path=emergency_weights_path,
+            device=device,
+        )
     if not dry_run and client is None:
         client = BackendTelemetryClient(backend_url=backend_url)
 
@@ -145,6 +194,7 @@ def run_pipeline(
                 intersection_id=intersection_id,
                 frame_id=frame_idx,
                 fps=effective_fps / max(1, sample_every),
+                emergency_detector=emergency_detector if enable_emergency_detection else None,
             )
             processed_count += 1
 
@@ -272,6 +322,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=80,
         help="JPEG encoding quality (1-100) for published camera frames",
     )
+    parser.add_argument(
+        "--emergency-conf",
+        type=float,
+        default=0.65,
+        help="Confidence threshold for emergency vehicle classification",
+    )
+    parser.add_argument(
+        "--emergency-weights",
+        default=None,
+        help="Optional path to fine-tuned emergency classifier YOLO weights",
+    )
+    parser.add_argument(
+        "--disable-emergency",
+        action="store_true",
+        help="Disable emergency vehicle detection",
+    )
     return parser
 
 
@@ -299,6 +365,9 @@ def main() -> None:
         publish_video=args.publish_video,
         video_frame_every=args.video_frame_every,
         jpeg_quality=args.jpeg_quality,
+        emergency_conf_threshold=args.emergency_conf,
+        emergency_weights_path=args.emergency_weights,
+        enable_emergency_detection=not args.disable_emergency,
     )
     sys.exit(exit_code)
 
