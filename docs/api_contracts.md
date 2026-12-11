@@ -319,3 +319,102 @@ Optional topic filter query string: `?topics=density,signal,emergency,v2v,tick`
 - `V2V_NOTIFICATION`: Broadcast when `V2VMessage` items are received.
 - `SIMULATION_TICK`: Periodic simulation heartbeat & KPI metrics.
 - `SYSTEM_STATUS`: Backend mode switches and module health changes.
+
+---
+
+## 6. Live Annotated Camera Streaming (`cv_module` -> Backend -> React)
+
+### `POST /api/v1/camera/frames/{intersection_id}`
+Accepts raw annotated JPEG image bytes from the CV module and keeps only the latest frame in memory per `(intersection_id, source_id)`.
+
+**Required Metadata** (supplied via query parameters or HTTP headers; query parameters take precedence):
+- `source_id` (query `?source_id=cam-int01`) **or** header `X-Source-Id: cam-int01`
+- `frame_id` (query `?frame_id=42`, integer `>= 0`) **or** header `X-Frame-Id: 42`
+
+**Headers & Body**
+- `Content-Type: image/jpeg` (also accepts `image/jpg` or `application/octet-stream`)
+- Body: raw JPEG bytes (must contain JPEG SOI `FF D8 FF` and EOI `FF D9`, max 10 MiB)
+
+**Response `200 OK`**
+```json
+{
+  "accepted": true,
+  "intersection_id": "INT-01",
+  "source_id": "cam-int01",
+  "frame_id": 42,
+  "seq": 42,
+  "bytes_received": 18432,
+  "stream_url": "/api/v1/camera/stream/INT-01",
+  "received_at": "2026-12-11T10:06:00.123456Z"
+}
+```
+
+**Error Responses**
+- `400 Bad Request`: Empty body.
+- `404 Not Found`: Unknown `intersection_id`.
+- `413 Content Too Large`: Frame exceeds 10 MiB.
+- `415 Unsupported Media Type`: Non-image `Content-Type` (e.g. `application/json`).
+- `422 Unprocessable Content`: Missing/blank `source_id`, missing/negative/non-integer `frame_id`, or invalid JPEG bytes.
+
+### `GET /api/v1/camera/stream/{intersection_id}`
+Exposes a live MJPEG stream (`multipart/x-mixed-replace; boundary=frame`) for direct consumption in React via `<img src="/api/v1/camera/stream/INT-01" />`.
+
+- Optional query parameter: `?source_id=cam-int01` (filters to a specific camera source; defaults to the latest active source at that intersection).
+- Optional query parameter: `?max_frames=1` (caps emitted frames for bounded test clients; omit for continuous live streaming).
+- Each multipart chunk has the form:
+  ```text
+  --frame\r\n
+  Content-Type: image/jpeg\r\n
+  Content-Length: <bytes>\r\n\r\n
+  <raw JPEG bytes>\r\n
+  ```
+
+### `GET /api/v1/camera/status`
+Returns camera availability, source IDs, latest frame IDs, byte sizes, and active stream viewer counts for every canonical intersection.
+
+**Response `200 OK`**
+```json
+{
+  "total_intersections": 6,
+  "active_cameras": 1,
+  "cameras": [
+    {
+      "intersection_id": "INT-01",
+      "intersection_name": "Central Ave & 1st St",
+      "has_frame": true,
+      "latest_source_id": "cam-int01",
+      "latest_frame_id": 42,
+      "stream_url": "/api/v1/camera/stream/INT-01",
+      "ingest_url": "/api/v1/camera/frames/INT-01",
+      "last_updated": "2026-12-11T10:06:00.123456Z",
+      "frame_bytes_len": 18432,
+      "active_viewers": 1,
+      "sources": [
+        {
+          "source_id": "cam-int01",
+          "has_frame": true,
+          "latest_frame_id": 42,
+          "last_updated": "2026-12-11T10:06:00.123456Z",
+          "frame_bytes_len": 18432,
+          "active_viewers": 1
+        }
+      ]
+    }
+  ]
+}
+```
+
+### How the CV Module Publishes Annotated Frames
+After drawing bounding boxes and lane ROIs (`annotated = draw_detections(...)`), encode the frame as JPEG (`cv2.imencode(".jpg", annotated)`) and publish the raw bytes alongside structured telemetry:
+```python
+ok, encoded = cv2.imencode(".jpg", annotated, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+if ok:
+    httpx.post(
+        f"{backend_url}/api/v1/camera/frames/{intersection_id}",
+        params={"source_id": source_id, "frame_id": frame_id},
+        headers={"Content-Type": "image/jpeg"},
+        content=encoded.tobytes(),
+        timeout=2.0,
+        trust_env=False,
+    )
+```

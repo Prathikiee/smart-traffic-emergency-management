@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from traffic_contracts import WsEventType
 
 from .api import (
+    camera_router,
     emergency_router,
     health_router,
     signals_router,
@@ -16,13 +17,14 @@ from .api import (
 )
 from .config import Settings, get_settings, load_topology
 from .services import AdaptiveSignalEngine
-from .state import TrafficStateStore
+from .state import CameraFrameStore, TrafficStateStore
 from .ws import ConnectionManager
 
 
 def _init_state(app: FastAPI, settings: Settings) -> None:
     topology = load_topology(settings.topology_path)
     app.state.store = TrafficStateStore(topology=topology, mode=settings.data_source_mode)
+    app.state.camera_store = CameraFrameStore(topology=topology)
     app.state.signal_engine = AdaptiveSignalEngine(
         cycle_sec=settings.default_cycle_sec,
         min_green_sec=settings.min_green_sec,
@@ -60,6 +62,7 @@ def create_app() -> FastAPI:
 
     app.include_router(health_router)
     app.include_router(telemetry_router)
+    app.include_router(camera_router)
     app.include_router(signals_router)
     app.include_router(emergency_router)
     app.include_router(sim_router)
