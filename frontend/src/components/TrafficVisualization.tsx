@@ -19,6 +19,7 @@ interface TrafficVisualizationProps {
   edgeWeights: Record<string, EdgeWeight>;
   activeEmergencies: EmergencyAlert[];
   activeRoutes: Record<string, EmergencyRoute>;
+  loading?: boolean;
 }
 
 export function TrafficVisualization({
@@ -27,16 +28,30 @@ export function TrafficVisualization({
   edgeWeights,
   activeEmergencies,
   activeRoutes,
+  loading = false,
 }: TrafficVisualizationProps) {
   const maxVehicles = Math.max(
     1,
     ...intersections.map((i) => getIntersectionVehicleCount(i))
   );
 
-  // Collect all edge IDs on any active emergency route for highlight
+  // Collect ordered active route edges & corridor junction ETAs from canonical route data
+  const routesList = Object.values(activeRoutes);
   const emergencyEdgeSet = new Set<string>();
-  Object.values(activeRoutes).forEach((route) => {
+  const corridorEtaByNode = new Map<string, { etaSec: number; hopOrder: number }>();
+  routesList.forEach((route) => {
     route.edge_sequence.forEach((eid) => emergencyEdgeSet.add(eid));
+    route.node_sequence.forEach((nid, idx) => {
+      if (!corridorEtaByNode.has(nid)) {
+        const etaMatch = route.upcoming_intersections?.find(
+          (u) => u.intersection_id === nid
+        );
+        corridorEtaByNode.set(nid, {
+          etaSec: etaMatch?.eta_sec ?? 0,
+          hopOrder: idx + 1,
+        });
+      }
+    });
   });
 
   // Map intersection coordinates (x: 0..800, y: 0..400) to SVG viewport (760 x 320)
@@ -54,7 +69,14 @@ export function TrafficVisualization({
           <MapIcon size={18} color="#10b981" />
           <span>Traffic Visualization &amp; Network Map</span>
         </div>
-        <div style={{ display: "flex", gap: "0.75rem", fontSize: "0.75rem" }}>
+        <div
+          style={{
+            display: "flex",
+            gap: "0.75rem",
+            fontSize: "0.75rem",
+            flexWrap: "wrap",
+          }}
+        >
           <span style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }}>
             <span className="dot" style={{ backgroundColor: "#10b981" }} /> Low
           </span>
@@ -62,7 +84,10 @@ export function TrafficVisualization({
             <span className="dot" style={{ backgroundColor: "#f59e0b" }} /> Moderate
           </span>
           <span style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem" }}>
-            <span className="dot" style={{ backgroundColor: "#ef4444" }} /> High / Critical
+            <span className="dot" style={{ backgroundColor: "#ef4444" }} /> High / Blocked
+          </span>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: "0.3rem", color: "#7dd3fc" }}>
+            <span className="dot" style={{ backgroundColor: "#38bdf8" }} /> Active Emergency Route
           </span>
         </div>
       </div>
@@ -76,6 +101,8 @@ export function TrafficVisualization({
               justifyContent: "space-between",
               alignItems: "center",
               marginBottom: "0.75rem",
+              gap: "0.5rem",
+              flexWrap: "wrap",
             }}
           >
             <h3 style={{ fontSize: "0.9rem", fontWeight: 600 }}>
@@ -83,10 +110,15 @@ export function TrafficVisualization({
             </h3>
             <span style={{ fontSize: "0.74rem", color: "var(--text-secondary)" }}>
               {topology?.edges.length ?? 14} directed road segments
+              {routesList.length > 0
+                ? ` · ${routesList.length} active corridor route(s)`
+                : ""}
             </span>
           </div>
 
-          {topology && topology.intersections.length > 0 ? (
+          {loading && !topology ? (
+            <div className="empty-state-box">Loading city corridor topology...</div>
+          ) : topology && topology.intersections.length > 0 ? (
             <svg
               viewBox="0 0 760 320"
               style={{
@@ -99,7 +131,6 @@ export function TrafficVisualization({
               role="img"
               aria-label="City traffic grid topology map"
             >
-              {/* Subtle background grid */}
               <defs>
                 <pattern
                   id="gridPattern"
@@ -114,10 +145,20 @@ export function TrafficVisualization({
                     strokeWidth="1"
                   />
                 </pattern>
+                <marker
+                  id="emergencyArrow"
+                  markerWidth="7"
+                  markerHeight="7"
+                  refX="6"
+                  refY="3.5"
+                  orient="auto"
+                >
+                  <polygon points="0 0, 7 3.5, 0 7" fill="#38bdf8" />
+                </marker>
               </defs>
               <rect width="760" height="320" fill="url(#gridPattern)" />
 
-              {/* Road Edges */}
+              {/* Canonical Road Edges */}
               {topology.edges.map((edge) => {
                 const fromNode = topology.intersections.find(
                   (i) => i.intersection_id === edge.from_intersection
@@ -139,28 +180,56 @@ export function TrafficVisualization({
                 const nx = (-dy / len) * 5;
                 const ny = (dx / len) * 5;
 
+                // Shorten line end slightly so arrow stays clear of destination node circle
+                const trim = 22 / len;
+                const ex2 = x2 - dx * trim;
+                const ey2 = y2 - dy * trim;
+
                 const weight = edgeWeights[edge.edge_id];
-                const isEmergencyRoute = emergencyEdgeSet.has(edge.edge_id);
-                const strokeColor = isEmergencyRoute
-                  ? "#38bdf8"
-                  : weight
-                    ? getCongestionColor(weight.congestion_level)
-                    : "#475569";
+                const isBlocked = Boolean(weight?.blocked);
+                const isEmergencyRoute = !isBlocked && emergencyEdgeSet.has(edge.edge_id);
+                const strokeColor = isBlocked
+                  ? "#f87171"
+                  : isEmergencyRoute
+                    ? "#38bdf8"
+                    : weight
+                      ? getCongestionColor(weight.congestion_level)
+                      : "#475569";
+
+                const midX = (x1 + x2) / 2 + nx;
+                const midY = (y1 + y2) / 2 + ny;
 
                 return (
-                  <g key={edge.edge_id}>
+                  <g key={edge.edge_id} data-edge-id={edge.edge_id}>
                     <line
                       x1={x1 + nx}
                       y1={y1 + ny}
-                      x2={x2 + nx}
-                      y2={y2 + ny}
+                      x2={(isEmergencyRoute ? ex2 : x2) + nx}
+                      y2={(isEmergencyRoute ? ey2 : y2) + ny}
                       stroke={strokeColor}
-                      strokeWidth={isEmergencyRoute ? 4.5 : 3}
-                      strokeOpacity={isEmergencyRoute ? 0.95 : 0.72}
-                      strokeDasharray={isEmergencyRoute ? "8 4" : undefined}
+                      strokeWidth={isEmergencyRoute ? 4.5 : isBlocked ? 2.5 : 3}
+                      strokeOpacity={isBlocked ? 0.55 : isEmergencyRoute ? 0.96 : 0.72}
+                      strokeDasharray={
+                        isBlocked ? "4 4" : isEmergencyRoute ? "8 4" : undefined
+                      }
+                      markerEnd={isEmergencyRoute ? "url(#emergencyArrow)" : undefined}
                     />
+                    {isBlocked && (
+                      <text
+                        x={midX}
+                        y={midY - 4}
+                        textAnchor="middle"
+                        fill="#fca5a5"
+                        fontSize="8"
+                        fontWeight="700"
+                      >
+                        CLOSED
+                      </text>
+                    )}
                     <title>
                       {`${edge.edge_id}: ${edge.from_intersection} -> ${edge.to_intersection}` +
+                        (isBlocked ? " | BLOCKED" : "") +
+                        (isEmergencyRoute ? " | EMERGENCY ROUTE" : "") +
                         (weight
                           ? ` | Density ${Math.round(weight.density_score * 100)}% | ${weight.travel_time_sec}s`
                           : "")}
@@ -169,7 +238,7 @@ export function TrafficVisualization({
                 );
               })}
 
-              {/* Intersection Nodes */}
+              {/* Canonical Intersection Nodes */}
               {topology.intersections.map((node) => {
                 const cx = mapX(node.position.x);
                 const cy = mapY(node.position.y);
@@ -178,6 +247,9 @@ export function TrafficVisualization({
                   ? getCongestionColor(live.congestion_level)
                   : "#64748b";
                 const isPreempted = live?.signal.control_mode === "preempted";
+                const isPriorityGreen =
+                  isPreempted && live?.signal.preemption_stage === "priority_green";
+                const corridorInfo = corridorEtaByNode.get(node.intersection_id);
 
                 return (
                   <g key={node.intersection_id}>
@@ -186,9 +258,24 @@ export function TrafficVisualization({
                         cx={cx}
                         cy={cy}
                         r={26}
-                        fill="rgba(239, 68, 68, 0.18)"
-                        stroke="#ef4444"
-                        strokeWidth={1.5}
+                        fill={
+                          isPriorityGreen
+                            ? "rgba(16, 185, 129, 0.16)"
+                            : "rgba(245, 158, 11, 0.18)"
+                        }
+                        stroke={isPriorityGreen ? "#10b981" : "#f59e0b"}
+                        strokeWidth={1.6}
+                      />
+                    )}
+                    {corridorInfo && !isPreempted && (
+                      <circle
+                        cx={cx}
+                        cy={cy}
+                        r={24}
+                        fill="rgba(56, 189, 248, 0.12)"
+                        stroke="#38bdf8"
+                        strokeWidth={1.4}
+                        strokeDasharray="3 2"
                       />
                     )}
                     <circle
@@ -196,10 +283,9 @@ export function TrafficVisualization({
                       cy={cy}
                       r={19}
                       fill="#0f172a"
-                      stroke={congColor}
+                      stroke={corridorInfo ? "#38bdf8" : congColor}
                       strokeWidth={3}
                     />
-                    {/* NS / EW signal mini-indicator */}
                     {live && (
                       <circle
                         cx={cx + 13}
@@ -209,6 +295,19 @@ export function TrafficVisualization({
                         stroke="#070b14"
                         strokeWidth={1.2}
                       />
+                    )}
+                    {corridorInfo && (
+                      <text
+                        x={cx - 18}
+                        y={cy - 17}
+                        textAnchor="middle"
+                        fill="#7dd3fc"
+                        fontSize="9"
+                        fontWeight="700"
+                        fontFamily="ui-monospace, monospace"
+                      >
+                        #{corridorInfo.hopOrder}
+                      </text>
                     )}
                     <text
                       x={cx}
@@ -265,6 +364,46 @@ export function TrafficVisualization({
           ) : (
             <div className="empty-state-box">
               Topology data unavailable. Waiting for backend connection.
+            </div>
+          )}
+
+          {/* Active Route Corridor Strip below Map */}
+          {routesList.length > 0 && (
+            <div
+              style={{
+                marginTop: "0.75rem",
+                paddingTop: "0.65rem",
+                borderTop: "1px solid var(--border-subtle)",
+                display: "flex",
+                flexDirection: "column",
+                gap: "0.4rem",
+              }}
+            >
+              {routesList.map((route) => (
+                <div
+                  key={route.route_id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "0.5rem",
+                    flexWrap: "wrap",
+                    fontSize: "0.76rem",
+                  }}
+                >
+                  <span style={{ color: "#7dd3fc" }}>
+                    <strong className="mono">{route.vehicle_id}</strong> corridor:{" "}
+                    <span className="mono">{route.node_sequence.join(" → ")}</span>
+                  </span>
+                  <span className="mono" style={{ color: "var(--text-secondary)" }}>
+                    {route.edge_sequence.join(" → ")}
+                    {route.avoided_blocked_edges &&
+                    route.avoided_blocked_edges.length > 0
+                      ? ` · Avoided: ${route.avoided_blocked_edges.join(", ")}`
+                      : ""}
+                  </span>
+                </div>
+              ))}
             </div>
           )}
         </div>

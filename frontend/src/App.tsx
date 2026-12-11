@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AdaptiveSignalsPanel } from "./components/AdaptiveSignalsPanel";
 import { CameraFeed } from "./components/CameraFeed";
 import { EmergencyPanel } from "./components/EmergencyPanel";
@@ -12,39 +12,48 @@ import {
 } from "./components/SystemActivityPanel";
 import { TrafficVisualization } from "./components/TrafficVisualization";
 import {
+  fetchEmergencyHistory,
+  fetchEmergencyRoute,
   fetchHealth,
   fetchNetworkWeights,
   fetchStateSnapshot,
   fetchTopology,
+  fetchV2VStatus,
 } from "./services/api";
 import {
   connectDashboardSocket,
   type WsConnectionStatus,
 } from "./services/wsClient";
 import type {
-  AdaptiveTimingRecommendation,
-  ApproachDensity,
   CityTopology,
-  CongestionLevel,
-  DashboardSnapshot,
-  Direction,
-  EdgeWeight,
-  EmergencyAlert,
-  EmergencyRoute,
+  EmergencyRouteStatusResponse,
   HealthStatus,
-  SignalTiming,
-  V2VMessage,
   WsMessage,
 } from "./types/contracts";
+import {
+  applyWsMessageToDashboard,
+  buildRouteStatusFromRoute,
+  mergeV2VMessages,
+  updateEmergencyTimelines,
+  type DashboardLiveState,
+} from "./utils/emergencyHelpers";
 
 const MAX_EVENT_LOG = 30;
+
+const INITIAL_LIVE_STATE: DashboardLiveState = {
+  snapshot: null,
+  topology: null,
+  edgeWeights: {},
+  resolvedEmergencies: [],
+  routeStatusByVehicle: {},
+  v2vStatus: null,
+  timelines: {},
+};
 
 export function App() {
   const [activeSection, setActiveSection] = useState<NavSection>("all");
   const [health, setHealth] = useState<HealthStatus | null>(null);
-  const [topology, setTopology] = useState<CityTopology | null>(null);
-  const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
-  const [edgeWeights, setEdgeWeights] = useState<Record<string, EdgeWeight>>({});
+  const [liveState, setLiveState] = useState<DashboardLiveState>(INITIAL_LIVE_STATE);
   const [backendConnected, setBackendConnected] = useState<boolean>(false);
   const [wsStatus, setWsStatus] = useState<WsConnectionStatus>("connecting");
   const [loading, setLoading] = useState<boolean>(true);
@@ -52,6 +61,16 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
   const [events, setEvents] = useState<SystemEventLogItem[]>([]);
+
+  const seenWsSeqRef = useRef<Set<string>>(new Set());
+  const prevWsStatusRef = useRef<WsConnectionStatus>("connecting");
+  const isMountedRef = useRef<boolean>(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const pushEvent = useCallback((type: string, summary: string, timestamp?: string) => {
     const item: SystemEventLogItem = {
@@ -63,34 +82,142 @@ export function App() {
     setEvents((prev) => [item, ...prev].slice(0, MAX_EVENT_LOG));
   }, []);
 
+  const syncRoutesForEmergencies = useCallback(async (vehicleIds: string[]) => {
+    if (vehicleIds.length === 0) return;
+    const results = await Promise.allSettled(
+      vehicleIds.map((id) => fetchEmergencyRoute(id))
+    );
+    const nextEntries: Record<string, EmergencyRouteStatusResponse> = {};
+    results.forEach((res) => {
+      if (res.status === "fulfilled" && res.value) {
+        nextEntries[res.value.vehicle_id] = res.value;
+      }
+    });
+    if (Object.keys(nextEntries).length === 0) return;
+
+    setLiveState((prev) => {
+      const nextRouteStatus = { ...prev.routeStatusByVehicle, ...nextEntries };
+      if (!prev.snapshot) {
+        return { ...prev, routeStatusByVehicle: nextRouteStatus };
+      }
+      const nextRoutes = { ...prev.snapshot.active_routes };
+      Object.entries(nextEntries).forEach(([vid, info]) => {
+        if (info.route) {
+          nextRoutes[vid] = info.route;
+        } else {
+          delete nextRoutes[vid];
+        }
+      });
+      return {
+        ...prev,
+        routeStatusByVehicle: nextRouteStatus,
+        snapshot: {
+          ...prev.snapshot,
+          active_routes: nextRoutes,
+        },
+      };
+    });
+  }, []);
+
   const loadDashboardData = useCallback(
     async (isManual = false) => {
       if (isManual) setIsRefreshing(true);
       try {
-        const [healthRes, topoRes, stateRes, weightsRes] = await Promise.allSettled([
+        const [
+          healthRes,
+          topoRes,
+          stateRes,
+          weightsRes,
+          historyRes,
+          v2vStatusRes,
+        ] = await Promise.allSettled([
           fetchHealth(),
           fetchTopology(),
           fetchStateSnapshot(),
           fetchNetworkWeights(),
+          fetchEmergencyHistory(20),
+          fetchV2VStatus(50),
         ]);
 
         let anySuccess = false;
+        let nextHealth: HealthStatus | null = null;
         if (healthRes.status === "fulfilled") {
-          setHealth(healthRes.value);
+          nextHealth = healthRes.value;
+          setHealth(nextHealth);
           anySuccess = true;
         }
-        if (topoRes.status === "fulfilled") {
-          setTopology(topoRes.value);
+
+        const fetchedTopo = topoRes.status === "fulfilled" ? topoRes.value : null;
+        const fetchedSnap = stateRes.status === "fulfilled" ? stateRes.value : null;
+        const fetchedWeights = weightsRes.status === "fulfilled" ? weightsRes.value : null;
+        const fetchedHistory = historyRes.status === "fulfilled" ? historyRes.value : null;
+        const fetchedV2V = v2vStatusRes.status === "fulfilled" ? v2vStatusRes.value : null;
+
+        if (fetchedTopo || fetchedSnap || fetchedWeights || fetchedHistory || fetchedV2V) {
           anySuccess = true;
         }
-        if (stateRes.status === "fulfilled") {
-          setSnapshot(stateRes.value);
-          setEdgeWeights(stateRes.value.edge_weights);
-          anySuccess = true;
-        }
-        if (weightsRes.status === "fulfilled") {
-          setEdgeWeights(weightsRes.value);
-          anySuccess = true;
+
+        const activeVehicleIdsToSync: string[] = [];
+        setLiveState((prev) => {
+          const nextSnap = fetchedSnap
+            ? {
+                ...fetchedSnap,
+                recent_v2v_messages: mergeV2VMessages(
+                  [],
+                  fetchedV2V?.recent_messages ?? fetchedSnap.recent_v2v_messages ?? [],
+                  50
+                ),
+              }
+            : prev.snapshot
+              ? {
+                  ...prev.snapshot,
+                  recent_v2v_messages: fetchedV2V
+                    ? mergeV2VMessages([], fetchedV2V.recent_messages, 50)
+                    : prev.snapshot.recent_v2v_messages,
+                }
+              : null;
+
+          const nextTopology: CityTopology | null =
+            fetchedTopo ?? nextSnap?.topology ?? prev.topology;
+          const nextWeights = fetchedWeights ?? nextSnap?.edge_weights ?? prev.edgeWeights;
+          const nextResolved = fetchedHistory ?? prev.resolvedEmergencies;
+
+          const routeMap: Record<string, EmergencyRouteStatusResponse> = {
+            ...prev.routeStatusByVehicle,
+          };
+          if (nextSnap) {
+            Object.entries(nextSnap.active_routes).forEach(([vid, r]) => {
+              routeMap[vid] = buildRouteStatusFromRoute(r);
+            });
+            nextSnap.active_emergencies.forEach((emg) => {
+              if (emg.destination_node && emg.destination_node !== "PENDING") {
+                activeVehicleIdsToSync.push(emg.vehicle_id);
+              }
+            });
+          }
+
+          let nextTimelines = updateEmergencyTimelines(
+            prev.timelines,
+            nextSnap?.active_emergencies ?? []
+          );
+          if (fetchedHistory) {
+            nextTimelines = updateEmergencyTimelines(nextTimelines, fetchedHistory);
+          }
+
+          return {
+            ...prev,
+            snapshot: nextSnap,
+            topology: nextTopology,
+            edgeWeights: nextWeights,
+            resolvedEmergencies: nextResolved,
+            routeStatusByVehicle: routeMap,
+            v2vStatus: fetchedV2V ?? prev.v2vStatus,
+            timelines: nextTimelines,
+          };
+        });
+
+        if (activeVehicleIdsToSync.length > 0) {
+          void syncRoutesForEmergencies(activeVehicleIdsToSync);
         }
 
         if (anySuccess) {
@@ -98,7 +225,10 @@ export function App() {
           setError(null);
           setLastUpdated(new Date());
           if (isManual) {
-            pushEvent("API_SYNC", "Refreshed health, topology, state, and edge weights");
+            pushEvent(
+              "API_SYNC",
+              "Refreshed health, topology, state, routes, V2V status, and edge weights"
+            );
           }
         } else {
           const reason =
@@ -116,10 +246,10 @@ export function App() {
         setIsRefreshing(false);
       }
     },
-    [pushEvent]
+    [pushEvent, syncRoutesForEmergencies]
   );
 
-  // Initial load + periodic health sync
+  // Initial load + periodic health & V2V status sync
   useEffect(() => {
     void loadDashboardData(false);
     const interval = window.setInterval(() => {
@@ -132,227 +262,198 @@ export function App() {
         .catch(() => {
           setBackendConnected(false);
         });
+      fetchV2VStatus(50)
+        .then((v2v) => {
+          setLiveState((prev) => ({
+            ...prev,
+            v2vStatus: v2v,
+            snapshot: prev.snapshot
+              ? {
+                  ...prev.snapshot,
+                  recent_v2v_messages: mergeV2VMessages(
+                    prev.snapshot.recent_v2v_messages,
+                    v2v.recent_messages,
+                    50
+                  ),
+                }
+              : prev.snapshot,
+          }));
+        })
+        .catch(() => {});
     }, 10000);
     return () => window.clearInterval(interval);
   }, [loadDashboardData]);
 
-  // WebSocket live updates
+  // WebSocket live event stream with StrictMode-safe duplicate suppression and reconnect resync
   useEffect(() => {
     const handleWsMessage = (msg: WsMessage) => {
+      if (typeof msg.seq === "number" && msg.seq > 0) {
+        const dedupKey = `${msg.event}:${msg.seq}`;
+        if (seenWsSeqRef.current.has(dedupKey)) {
+          return;
+        }
+        seenWsSeqRef.current.add(dedupKey);
+        if (seenWsSeqRef.current.size > 400) {
+          const oldest = seenWsSeqRef.current.values().next().value;
+          if (oldest) seenWsSeqRef.current.delete(oldest);
+        }
+      }
+
       setLastUpdated(new Date());
+      setLiveState((prev) => applyWsMessageToDashboard(prev, msg).nextState);
 
       switch (msg.event) {
-        case "STATE_SNAPSHOT": {
-          const snap = msg.payload as unknown as DashboardSnapshot;
-          if (snap && snap.intersections) {
-            setSnapshot(snap);
-            setTopology(snap.topology);
-            setEdgeWeights(snap.edge_weights ?? {});
-            setBackendConnected(true);
-            pushEvent("STATE_SNAPSHOT", "Received full dashboard state snapshot", msg.timestamp);
-          }
+        case "STATE_SNAPSHOT":
+          pushEvent("STATE_SNAPSHOT", "Received full dashboard state snapshot", msg.timestamp);
           break;
-        }
         case "DENSITY_UPDATE": {
-          const payload = msg.payload as {
-            intersection_id: string;
-            approaches: Partial<Record<Direction, ApproachDensity>>;
-            avg_density: number;
-            congestion_level: CongestionLevel;
-            total_detected_vehicles?: number;
+          const p = msg.payload as {
+            intersection_id?: string;
             telemetry_source?: string;
-            last_source_id?: string | null;
-            last_frame_id?: number | null;
+            avg_density?: number;
+            congestion_level?: string;
+            edge_weights?: Record<string, unknown>;
           };
-          setSnapshot((prev) => {
-            if (!prev || !prev.intersections[payload.intersection_id]) return prev;
-            const current = prev.intersections[payload.intersection_id];
-            const updatedIntersections = {
-              ...prev.intersections,
-              [payload.intersection_id]: {
-                ...current,
-                approaches: payload.approaches,
-                avg_density: payload.avg_density,
-                congestion_level: payload.congestion_level,
-                total_detected_vehicles:
-                  payload.total_detected_vehicles ?? current.total_detected_vehicles,
-                telemetry_source:
-                  payload.telemetry_source ?? current.telemetry_source,
-                last_source_id: payload.last_source_id ?? current.last_source_id,
-                last_frame_id: payload.last_frame_id ?? current.last_frame_id,
-                last_telemetry_at: msg.timestamp,
-              },
-            };
-            const vals = Object.values(updatedIntersections);
-            const avgNetDensity = vals.length
-              ? Number(
-                  (
-                    vals.reduce((sum, s) => sum + s.avg_density, 0) / vals.length
-                  ).toFixed(3)
-                )
-              : 0;
-            return {
-              ...prev,
-              intersections: updatedIntersections,
-              metrics: {
-                ...prev.metrics,
-                avg_network_density: avgNetDensity,
-                avg_wait_time_sec: Number((12 + avgNetDensity * 35).toFixed(1)),
-              },
-            };
-          });
-          // Keep network edge weights in sync with incoming density updates
-          void fetchNetworkWeights()
-            .then(setEdgeWeights)
-            .catch(() => {});
           pushEvent(
             "DENSITY_UPDATE",
-            `${payload.intersection_id} (${payload.telemetry_source ?? "telemetry"}) density ${Math.round(payload.avg_density * 100)}% (${payload.congestion_level})`,
+            `${p.intersection_id ?? "INT"} (${p.telemetry_source ?? "telemetry"}) density ${Math.round((p.avg_density ?? 0) * 100)}% (${p.congestion_level ?? "unknown"})`,
             msg.timestamp
           );
+          if (!p.edge_weights) {
+            void fetchNetworkWeights()
+              .then((weights) => {
+                if (!isMountedRef.current) return;
+                setLiveState((sPrev) => ({
+                  ...sPrev,
+                  edgeWeights: weights,
+                  snapshot: sPrev.snapshot
+                    ? { ...sPrev.snapshot, edge_weights: weights }
+                    : sPrev.snapshot,
+                }));
+              })
+              .catch(() => {});
+          }
           break;
         }
         case "SIGNAL_UPDATE": {
-          const payload = msg.payload as {
-            signal: SignalTiming;
-            recommendation?: AdaptiveTimingRecommendation | null;
+          const p = msg.payload as {
+            signal?: { intersection_id?: string; current_phase_id?: string; preemption_stage?: string; control_mode?: string };
           };
-          if (!payload?.signal) break;
-          setSnapshot((prev) => {
-            if (!prev || !prev.intersections[payload.signal.intersection_id]) return prev;
-            const current = prev.intersections[payload.signal.intersection_id];
-            const updatedIntersections = {
-              ...prev.intersections,
-              [payload.signal.intersection_id]: {
-                ...current,
-                signal: payload.signal,
-                latest_recommendation:
-                  payload.recommendation ?? current.latest_recommendation,
-              },
-            };
-            const preemptedCount = Object.values(updatedIntersections).filter(
-              (s) => s.signal.control_mode === "preempted"
-            ).length;
-            return {
-              ...prev,
-              intersections: updatedIntersections,
-              metrics: {
-                ...prev.metrics,
-                preempted_intersections: preemptedCount,
-              },
-            };
-          });
-          pushEvent(
-            "SIGNAL_UPDATE",
-            `${payload.signal.intersection_id} phase ${payload.signal.current_phase_id} (${payload.signal.control_mode})`,
-            msg.timestamp
-          );
-          break;
-        }
-        case "SYSTEM_STATUS": {
-          const payload = msg.payload as {
-            component?: string;
-            status?: string;
-            detail?: string;
-          };
-          const detail = payload?.detail ?? "";
-          const modeMatch = detail.match(/mode=(mock|cv_live|sumo|hybrid)/);
-          if (modeMatch) {
-            const nextMode = modeMatch[1] as DashboardSnapshot["mode"];
-            setSnapshot((prev) => (prev ? { ...prev, mode: nextMode } : prev));
-            setHealth((prev) => (prev ? { ...prev, mode: nextMode } : prev));
-          }
-          pushEvent(
-            "SYSTEM_STATUS",
-            `${payload?.component ?? "system"}: ${payload?.status ?? "update"}${detail ? ` (${detail})` : ""}`,
-            msg.timestamp
-          );
-          break;
-        }
-        case "EMERGENCY_ALERT": {
-          const alert = msg.payload as unknown as EmergencyAlert;
-          if (!alert?.vehicle_id) break;
-          setSnapshot((prev) => {
-            if (!prev) return prev;
-            const filtered = prev.active_emergencies.filter(
-              (e) => e.vehicle_id !== alert.vehicle_id
-            );
-            const updated =
-              alert.status === "arrived" || alert.status === "cleared"
-                ? filtered
-                : [alert, ...filtered];
-            return {
-              ...prev,
-              active_emergencies: updated,
-              metrics: {
-                ...prev.metrics,
-                active_emergency_count: updated.length,
-              },
-            };
-          });
-          pushEvent(
-            "EMERGENCY_ALERT",
-            `${alert.vehicle_id} (${alert.vehicle_type}) ${alert.status}`,
-            msg.timestamp
-          );
-          break;
-        }
-        case "ROUTE_UPDATE": {
-          const route = msg.payload as unknown as EmergencyRoute;
-          if (!route?.vehicle_id) break;
-          setSnapshot((prev) => {
-            if (!prev) return prev;
-            return {
-              ...prev,
-              active_routes: {
-                ...prev.active_routes,
-                [route.vehicle_id]: route,
-              },
-            };
-          });
-          pushEvent(
-            "ROUTE_UPDATE",
-            `Corridor route ${route.route_id} for ${route.vehicle_id}`,
-            msg.timestamp
-          );
-          break;
-        }
-        case "V2V_NOTIFICATION": {
-          const payload = msg.payload as { alerts?: V2VMessage[] };
-          const incoming = payload?.alerts ?? [];
-          if (incoming.length > 0) {
-            setSnapshot((prev) => {
-              if (!prev) return prev;
-              return {
-                ...prev,
-                recent_v2v_messages: [...incoming, ...prev.recent_v2v_messages].slice(
-                  0,
-                  50
-                ),
-              };
-            });
+          if (p?.signal) {
             pushEvent(
-              "V2V_NOTIFICATION",
-              `${incoming.length} V2V corridor alert(s) broadcast`,
+              "SIGNAL_UPDATE",
+              `${p.signal.intersection_id ?? "INT"} ${p.signal.preemption_stage ?? p.signal.control_mode ?? "signal"} (${p.signal.current_phase_id ?? "—"})`,
               msg.timestamp
             );
           }
           break;
         }
-        default: {
-          pushEvent(msg.event, JSON.stringify(msg.payload).slice(0, 90), msg.timestamp);
+        case "EMERGENCY_ALERT": {
+          const a = msg.payload as {
+            vehicle_id?: string;
+            vehicle_type?: string;
+            status?: string;
+            lifecycle_state?: string;
+            destination_node?: string;
+          };
+          if (a?.vehicle_id) {
+            pushEvent(
+              "EMERGENCY_ALERT",
+              `${a.vehicle_id} (${a.vehicle_type ?? "unit"}) ${a.status ?? "updated"}`,
+              msg.timestamp
+            );
+            const resolved =
+              a.status === "cleared" ||
+              a.status === "arrived" ||
+              a.lifecycle_state === "resolved";
+            if (resolved) {
+              void fetchEmergencyHistory(20)
+                .then((hist) => {
+                  if (!isMountedRef.current) return;
+                  setLiveState((sPrev) => ({ ...sPrev, resolvedEmergencies: hist }));
+                })
+                .catch(() => {});
+            } else if (a.destination_node && a.destination_node !== "PENDING") {
+              void syncRoutesForEmergencies([a.vehicle_id]);
+            }
+          }
           break;
         }
+        case "ROUTE_UPDATE": {
+          const r = msg.payload as {
+            vehicle_id?: string;
+            route_id?: string;
+            node_sequence?: string[];
+          };
+          if (r?.vehicle_id) {
+            pushEvent(
+              "ROUTE_UPDATE",
+              `Route ${r.route_id ?? ""} for ${r.vehicle_id}: ${(r.node_sequence ?? []).join(" -> ")}`,
+              msg.timestamp
+            );
+          }
+          void fetchV2VStatus(50)
+            .then((v2v) => {
+              if (!isMountedRef.current) return;
+              setLiveState((sPrev) => ({ ...sPrev, v2vStatus: v2v }));
+            })
+            .catch(() => {});
+          break;
+        }
+        case "V2V_NOTIFICATION": {
+          const p = msg.payload as { alerts?: unknown[] };
+          const count = p?.alerts?.length ?? 0;
+          if (count > 0) {
+            pushEvent("V2V_NOTIFICATION", `${count} simulated V2V corridor alert(s)`, msg.timestamp);
+            void fetchV2VStatus(50)
+              .then((v2v) => {
+                if (!isMountedRef.current) return;
+                setLiveState((sPrev) => ({ ...sPrev, v2vStatus: v2v }));
+              })
+              .catch(() => {});
+          }
+          break;
+        }
+        case "SYSTEM_STATUS": {
+          const p = msg.payload as { component?: string; status?: string; detail?: string };
+          const detail = p?.detail ?? "";
+          const modeMatch = detail.match(/mode=(mock|cv_live|sumo|hybrid)/);
+          if (modeMatch) {
+            const nextMode = modeMatch[1] as NonNullable<DashboardLiveState["modeOverride"]>;
+            setHealth((hPrev) => (hPrev ? { ...hPrev, mode: nextMode } : hPrev));
+          }
+          pushEvent(
+            "SYSTEM_STATUS",
+            `${p?.component ?? "system"}: ${p?.status ?? "update"}${detail ? ` (${detail})` : ""}`,
+            msg.timestamp
+          );
+          break;
+        }
+        default:
+          pushEvent(msg.event, JSON.stringify(msg.payload).slice(0, 90), msg.timestamp);
+          break;
       }
     };
 
     const disconnect = connectDashboardSocket({
       onMessage: handleWsMessage,
-      onStatusChange: setWsStatus,
+      onStatusChange: (nextStatus) => {
+        const prevStatus = prevWsStatusRef.current;
+        prevWsStatusRef.current = nextStatus;
+        setWsStatus(nextStatus);
+        if (
+          nextStatus === "connected" &&
+          (prevStatus === "disconnected" || prevStatus === "error")
+        ) {
+          seenWsSeqRef.current.clear();
+          void loadDashboardData(false);
+        }
+      },
     });
     return disconnect;
-  }, [pushEvent]);
+  }, [loadDashboardData, pushEvent, syncRoutesForEmergencies]);
 
+  const snapshot = liveState.snapshot;
   const orderedIntersections = useMemo(() => {
     if (!snapshot) return [];
     const list = Object.values(snapshot.intersections);
@@ -361,7 +462,7 @@ export function App() {
     );
   }, [snapshot]);
 
-  const effectiveTopology = topology ?? snapshot?.topology ?? null;
+  const effectiveTopology = liveState.topology ?? snapshot?.topology ?? null;
   const cityName = effectiveTopology?.city_name ?? "MetroGrid-6";
   const currentMode = snapshot?.mode ?? health?.mode ?? "mock";
   const showAll = activeSection === "all";
@@ -450,17 +551,28 @@ export function App() {
             <TrafficVisualization
               topology={effectiveTopology}
               intersections={orderedIntersections}
-              edgeWeights={edgeWeights}
+              edgeWeights={liveState.edgeWeights}
               activeEmergencies={snapshot?.active_emergencies ?? []}
               activeRoutes={snapshot?.active_routes ?? {}}
+              loading={loading}
             />
           )}
 
           {(showAll || activeSection === "emergency") && (
             <EmergencyPanel
               emergencies={snapshot?.active_emergencies ?? []}
+              resolvedEmergencies={liveState.resolvedEmergencies}
               routes={snapshot?.active_routes ?? {}}
+              routeStatusByVehicle={liveState.routeStatusByVehicle}
               v2vMessages={snapshot?.recent_v2v_messages ?? []}
+              v2vStatus={liveState.v2vStatus}
+              intersections={orderedIntersections}
+              edgeWeights={liveState.edgeWeights}
+              timelines={liveState.timelines}
+              mode={currentMode}
+              loading={loading}
+              backendConnected={backendConnected}
+              error={error}
             />
           )}
 

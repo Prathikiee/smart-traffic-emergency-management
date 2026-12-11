@@ -7,6 +7,8 @@ export interface WsClientOptions {
   onMessage: WsHandler;
   onStatusChange?: (status: WsConnectionStatus) => void;
   reconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+  staleTimeoutMs?: number;
 }
 
 export function connectDashboardSocket(
@@ -17,11 +19,51 @@ export function connectDashboardSocket(
       ? { onMessage: onMessageOrOptions }
       : onMessageOrOptions;
 
-  const { onMessage, onStatusChange, reconnectDelayMs = 4000 } = options;
+  const {
+    onMessage,
+    onStatusChange,
+    reconnectDelayMs = 3000,
+    maxReconnectDelayMs = 15000,
+    staleTimeoutMs = 45000,
+  } = options;
 
   let socket: WebSocket | null = null;
   let reconnectTimer: number | null = null;
+  let staleTimer: number | null = null;
+  let keepaliveTimer: number | null = null;
   let closedIntentionally = false;
+  let attemptCount = 0;
+
+  const clearTimers = () => {
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (staleTimer !== null) {
+      window.clearTimeout(staleTimer);
+      staleTimer = null;
+    }
+    if (keepaliveTimer !== null) {
+      window.clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+    }
+  };
+
+  const resetStaleWatchdog = () => {
+    if (staleTimer !== null) {
+      window.clearTimeout(staleTimer);
+    }
+    if (staleTimeoutMs <= 0) return;
+    staleTimer = window.setTimeout(() => {
+      if (!closedIntentionally && socket && socket.readyState === WebSocket.OPEN) {
+        try {
+          socket.send("ping");
+        } catch {
+          socket.close();
+        }
+      }
+    }, staleTimeoutMs);
+  };
 
   const connect = () => {
     if (closedIntentionally) return;
@@ -29,32 +71,58 @@ export function connectDashboardSocket(
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}/ws/dashboard`;
-    socket = new WebSocket(wsUrl);
+    const activeSocket = new WebSocket(wsUrl);
+    socket = activeSocket;
 
-    socket.onopen = () => {
+    activeSocket.onopen = () => {
+      if (closedIntentionally || socket !== activeSocket) return;
+      attemptCount = 0;
       onStatusChange?.("connected");
+      resetStaleWatchdog();
+      if (keepaliveTimer !== null) {
+        window.clearInterval(keepaliveTimer);
+      }
+      keepaliveTimer = window.setInterval(() => {
+        if (!closedIntentionally && socket === activeSocket && activeSocket.readyState === WebSocket.OPEN) {
+          try {
+            activeSocket.send("keepalive");
+          } catch {
+            // Let onclose handle reconnect cleanly
+          }
+        }
+      }, 25000);
     };
 
-    socket.onmessage = (event) => {
+    activeSocket.onmessage = (event) => {
+      if (closedIntentionally || socket !== activeSocket) return;
+      resetStaleWatchdog();
       try {
         const parsed = JSON.parse(event.data) as WsMessage;
+        if (!parsed || typeof parsed.event !== "string") return;
         onMessage(parsed);
       } catch {
         // Ignore malformed frames
       }
     };
 
-    socket.onerror = () => {
+    activeSocket.onerror = () => {
+      if (closedIntentionally || socket !== activeSocket) return;
       onStatusChange?.("error");
     };
 
-    socket.onclose = () => {
+    activeSocket.onclose = () => {
+      if (socket === activeSocket) {
+        clearTimers();
+        socket = null;
+      }
       if (closedIntentionally) {
         onStatusChange?.("disconnected");
         return;
       }
       onStatusChange?.("disconnected");
-      reconnectTimer = window.setTimeout(connect, reconnectDelayMs);
+      const delay = Math.min(maxReconnectDelayMs, reconnectDelayMs * 2 ** Math.min(attemptCount, 3));
+      attemptCount += 1;
+      reconnectTimer = window.setTimeout(connect, delay);
     };
   };
 
@@ -62,11 +130,10 @@ export function connectDashboardSocket(
 
   return () => {
     closedIntentionally = true;
-    if (reconnectTimer !== null) {
-      window.clearTimeout(reconnectTimer);
-    }
+    clearTimers();
     if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
       socket.close();
     }
+    socket = null;
   };
 }

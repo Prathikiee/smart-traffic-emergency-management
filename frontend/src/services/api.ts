@@ -6,8 +6,11 @@ import type {
   EdgeWeight,
   EmergencyAlert,
   EmergencyRoute,
+  EmergencyRouteStatusResponse,
   HealthStatus,
+  PreemptionStatusResponse,
   V2VMessage,
+  V2VStatusResponse,
 } from "../types/contracts";
 import { parseCameraStatusResponse } from "../utils/cameraHelpers";
 
@@ -51,20 +54,69 @@ export function fetchSignalRecommendations(): Promise<
   );
 }
 
-export function fetchActiveEmergencies(): Promise<{
+export function fetchActiveEmergencies(
+  signal?: AbortSignal
+): Promise<{
   vehicles: EmergencyAlert[];
   routes: Record<string, EmergencyRoute>;
 }> {
   return fetchJson<{
     vehicles: EmergencyAlert[];
     routes: Record<string, EmergencyRoute>;
-  }>("/api/v1/emergency/active", "Active emergencies fetch failed");
+  }>("/api/v1/emergency/active", "Active emergencies fetch failed", signal);
 }
 
-export function fetchV2VAlerts(limit = 50): Promise<V2VMessage[]> {
+export function fetchEmergencyHistory(
+  limit = 20,
+  signal?: AbortSignal
+): Promise<EmergencyAlert[]> {
+  return fetchJson<EmergencyAlert[]>(
+    `/api/v1/emergency/history?limit=${limit}`,
+    "Emergency history fetch failed",
+    signal
+  );
+}
+
+export function fetchEmergencyRoute(
+  identifier: string,
+  signal?: AbortSignal
+): Promise<EmergencyRouteStatusResponse> {
+  return fetchJson<EmergencyRouteStatusResponse>(
+    `/api/v1/emergency/${encodeURIComponent(identifier)}/route`,
+    "Emergency route fetch failed",
+    signal
+  );
+}
+
+export function fetchV2VAlerts(
+  limit = 50,
+  signal?: AbortSignal
+): Promise<V2VMessage[]> {
   return fetchJson<V2VMessage[]>(
     `/api/v1/v2v/alerts?limit=${limit}`,
-    "V2V alerts fetch failed"
+    "V2V alerts fetch failed",
+    signal
+  );
+}
+
+export function fetchV2VStatus(
+  limit = 50,
+  signal?: AbortSignal
+): Promise<V2VStatusResponse> {
+  return fetchJson<V2VStatusResponse>(
+    `/api/v1/v2v/status?limit=${limit}`,
+    "V2V status fetch failed",
+    signal
+  );
+}
+
+export function fetchPreemptionStatus(
+  signal?: AbortSignal
+): Promise<PreemptionStatusResponse> {
+  return fetchJson<PreemptionStatusResponse>(
+    "/api/v1/signals/preemptions",
+    "Preemption status fetch failed",
+    signal
   );
 }
 

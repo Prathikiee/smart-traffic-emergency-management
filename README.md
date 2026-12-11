@@ -80,13 +80,18 @@ cd frontend
 npm install
 npm run dev
 ```
-Open `http://localhost:5173` in your browser (Vite proxies `/api` and `/ws` to `http://localhost:8000`).
+Open `http://localhost:5173` in your browser (Vite proxies `/api` and `/ws` to `http://localhost:8000`; set `VITE_PROXY_TARGET=http://127.0.0.1:<port>` if running the backend on a non-default port).
 
 #### Selecting a Live Camera Feed on the Dashboard
 1. Open the **LIVE CAMERA FEED** panel (visible on the Operations Center home view or via **Live Camera Feed** in the sidebar).
 2. Click an intersection pill (`INT-01` through `INT-06`) or select an intersection from the **Intersection** dropdown. Intersections actively receiving frames display a green indicator.
 3. Optionally pick a specific **Source** ID (or keep `Auto`) to stream `/api/v1/camera/stream/{intersection_id}` as live MJPEG video.
 4. Status badges reflect real stream availability (`LIVE`, `WAITING FOR CAMERA`, `DISCONNECTED`, or `ERROR`), along with the latest frame ID, byte size, and timestamp from `GET /api/v1/camera/status`. Use **Reconnect** / **Retry Stream** to re-establish an interrupted feed.
+
+#### Emergency Route, Simulated V2V & Signal Preemption Panels
+- **Emergency Overview & Route Guidance**: Hydrates from `GET /api/v1/state`, `GET /api/v1/emergency/{identifier}/route`, `GET /api/v1/emergency/history`, and live `EMERGENCY_ALERT` / `ROUTE_UPDATE` WebSocket events to display active vs resolved emergencies, confidence, origin/approach, route cost, ETA per corridor intersection, avoided blocked edges, and canonical topology route highlights on **Traffic Visualization & Network Map**.
+- **Simulated V2V Priority Coordination**: Connects `GET /api/v1/v2v/status` and `V2V_NOTIFICATION` events to render software-simulated warning (`HOLD_BEFORE_INTERSECTION`), yield (`YIELD_RIGHT` / `CLEAR_CENTER_LANE`), and cancellation (`CORRIDOR_CLEARED`) broadcasts explicitly labeled **SOFTWARE SIMULATION ONLY** (no physical radio hardware).
+- **Signal Preemption Stage Monitor**: Distinguishes safety transition phases (`min_green_hold`, `pedestrian_clearance`, `yellow_clearance`, `all_red_clearance`) from confirmed **Priority Green** and post-resolution **Restored Adaptive** state across **Adaptive Signal Management** and intersection cards.
 
 ### 6. Additional Module Setup
 - **Medha (`emergency_module/` — Dynamic Route Guidance & Simulated V2V)**:

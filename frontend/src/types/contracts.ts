@@ -88,6 +88,14 @@ export interface PhaseTiming {
   max_green_sec: number;
 }
 
+export type PreemptionStage =
+  | "normal"
+  | "min_green_hold"
+  | "pedestrian_clearance"
+  | "yellow_clearance"
+  | "all_red_clearance"
+  | "priority_green";
+
 export interface SignalTiming {
   intersection_id: string;
   control_mode: SignalControlMode;
@@ -97,6 +105,11 @@ export interface SignalTiming {
   cycle_length_sec: number;
   recommended_phases: PhaseTiming[];
   preempted_for_vehicle_id?: string | null;
+  target_approach_id?: string | null;
+  preemption_stage?: PreemptionStage | string;
+  pedestrian_clearance_remaining_sec?: number;
+  preemption_started_at?: string | null;
+  restored_from_preemption_at?: string | null;
   reason: string;
   updated_at: string;
 }
@@ -115,6 +128,14 @@ export interface EmergencyAlert {
   priority_level: number;
   detected_by: string;
   timestamp: string;
+  track_id?: number | null;
+  intersection_id?: string | null;
+  approach_id?: string | null;
+  source_id?: string | null;
+  confidence?: number | null;
+  frame_id?: number | null;
+  lifecycle_state?: string | null;
+  target_edge_ids?: string[];
 }
 
 export interface CorridorIntersectionETA {
@@ -275,6 +296,59 @@ export interface WsMessage<T = Record<string, unknown>> {
   timestamp: string;
   seq: number;
   payload: T;
+}
+
+export interface PreemptionAuditRecord {
+  intersection_id: string;
+  vehicle_id: string;
+  alert_id?: string | null;
+  target_approach_id: string;
+  target_phase_id: string;
+  priority_level: number;
+  reason: string;
+  stage: string;
+  granted_at: string;
+  priority_green_at?: string | null;
+  restored_at?: string | null;
+  restoration_state: string;
+}
+
+export interface PreemptionStatusResponse {
+  active_preemptions: Record<string, Record<string, unknown>>;
+  queued_requests: Record<string, Array<Record<string, unknown>>>;
+  audit_log: PreemptionAuditRecord[];
+}
+
+export interface EmergencyRouteStatusResponse {
+  vehicle_id: string;
+  alert_id: string;
+  origin_node: string;
+  destination_node: string;
+  has_route: boolean;
+  reachable: boolean;
+  reason?: string | null;
+  detail?: string | null;
+  total_cost_sec?: number | null;
+  avoided_blocked_edges: string[];
+  route?: EmergencyRoute | null;
+}
+
+export interface V2VVehicleStatusEntry {
+  vehicle_id: string;
+  alert_id?: string | null;
+  target_edge_ids: string[];
+  target_intersection_ids: string[];
+  messages: V2VMessage[];
+}
+
+export interface V2VStatusResponse {
+  simulation_only: boolean;
+  hardware_radio: boolean;
+  active_vehicle_count: number;
+  active_instruction_count: number;
+  total_v2v_alerts_sent: number;
+  active_by_vehicle: Record<string, V2VVehicleStatusEntry>;
+  recent_messages: V2VMessage[];
 }
 
 export interface CameraSourceStatus {

@@ -1,7 +1,7 @@
 import { Network } from "lucide-react";
 import type { Direction, IntersectionLiveState } from "../types/contracts";
+import { formatPreemptionDisplay } from "../utils/emergencyHelpers";
 import {
-  formatControlMode,
   formatTelemetrySource,
   formatTime,
   getCongestionColor,
@@ -63,6 +63,8 @@ export function IntersectionGrid({
             const congestionColor = getCongestionColor(congestion_level);
             const sourceInfo = formatTelemetrySource(telemetry_source);
             const isPreempted = signal.control_mode === "preempted";
+            const preemptDisplay = formatPreemptionDisplay(signal);
+            const pedRem = signal.pedestrian_clearance_remaining_sec ?? 0;
 
             const nsRec =
               latest_recommendation?.recommended_ns_green_sec ??
@@ -178,12 +180,22 @@ export function IntersectionGrid({
                     Signal:{" "}
                     <strong
                       style={{
-                        color: isPreempted ? "#fca5a5" : "#93c5fd",
+                        color: preemptDisplay.color,
                       }}
                     >
-                      {formatControlMode(signal.control_mode)}
+                      {preemptDisplay.badgeLabel}
                     </strong>
-                    {latest_recommendation && (
+                    {signal.target_approach_id && isPreempted && (
+                      <span className="mono" style={{ color: "#fca5a5", marginLeft: "0.35rem" }}>
+                        [{signal.target_approach_id}]
+                      </span>
+                    )}
+                    {pedRem > 0 && (
+                      <span className="mono" style={{ color: "#7dd3fc", marginLeft: "0.35rem" }}>
+                        (Ped {pedRem.toFixed(1)}s)
+                      </span>
+                    )}
+                    {latest_recommendation && !isPreempted && (
                       <span style={{ color: "#6ee7b7", marginLeft: "0.35rem" }}>
                         (-{latest_recommendation.estimated_wait_reduction_pct.toFixed(1)}% wait)
                       </span>
