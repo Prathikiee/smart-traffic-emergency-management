@@ -152,6 +152,90 @@ export interface V2VMessage {
   expires_at: string;
 }
 
+export interface ApproachConfig {
+  approach_id: string;
+  direction: Direction;
+  incoming_edge_id: string;
+  lanes: number;
+  sumo_lane_ids: string[];
+}
+
+export interface IntersectionConfig {
+  intersection_id: string;
+  name: string;
+  position: GeoPoint;
+  sumo_tls_id?: string | null;
+  approaches: ApproachConfig[];
+}
+
+export interface RoadEdgeConfig {
+  edge_id: string;
+  from_intersection: string;
+  to_intersection: string;
+  length_m: number;
+  speed_limit_mps: number;
+  lanes: number;
+  direction: Direction;
+}
+
+export interface CityTopology {
+  city_name: string;
+  intersections: IntersectionConfig[];
+  edges: RoadEdgeConfig[];
+}
+
+export interface EdgeWeight {
+  edge_id: string;
+  from_intersection: string;
+  to_intersection: string;
+  density_score: number;
+  congestion_level: CongestionLevel;
+  effective_speed_mps: number;
+  travel_time_sec: number;
+  blocked: boolean;
+}
+
+export interface AdaptiveTimingRecommendation {
+  intersection_id: string;
+  computed_at: string;
+  ns_demand_pcu: number;
+  ew_demand_pcu: number;
+  recommended_ns_green_sec: number;
+  recommended_ew_green_sec: number;
+  estimated_wait_reduction_pct: number;
+  applied: boolean;
+}
+
+export interface SystemMetrics {
+  avg_network_density: number;
+  avg_wait_time_sec: number;
+  active_emergency_count: number;
+  preempted_intersections: number;
+  total_v2v_alerts_sent: number;
+}
+
+export interface IntersectionLiveState {
+  config: IntersectionConfig;
+  approaches: Partial<Record<Direction, ApproachDensity>>;
+  avg_density: number;
+  congestion_level: CongestionLevel;
+  signal: SignalTiming;
+  latest_recommendation?: AdaptiveTimingRecommendation | null;
+}
+
+export interface DashboardSnapshot {
+  mode: DataSourceMode;
+  sim_running: boolean;
+  sim_step: number;
+  topology: CityTopology;
+  intersections: Record<string, IntersectionLiveState>;
+  edge_weights: Record<string, EdgeWeight>;
+  active_emergencies: EmergencyAlert[];
+  active_routes: Record<string, EmergencyRoute>;
+  recent_v2v_messages: V2VMessage[];
+  metrics: SystemMetrics;
+}
+
 export interface HealthStatus {
   status: string;
   service: string;
