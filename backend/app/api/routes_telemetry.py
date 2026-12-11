@@ -139,19 +139,35 @@ async def ingest_cv_telemetry(
     _validate_cv_payload(payload, existing_state)
     source_kind = _resolve_source_kind(payload.source_id, x_telemetry_source)
 
-    live_state, recommendation, mode_changed = await store.apply_cv_telemetry(
+    result = await store.apply_cv_telemetry(
         payload,
         signal_engine=signal_engine,
         source_kind=source_kind,
+        skip_if_live_cv=(source_kind == "mock"),
     )
+    live_state = result["live_state"]
+    recommendation = result["recommendation"]
 
-    if mode_changed:
+    if result["skipped"]:
+        return {
+            "accepted": False,
+            "skipped": True,
+            "reason": "live_cv_active",
+            "intersection_id": payload.intersection_id,
+            "telemetry_source": live_state.telemetry_source,
+            "mode": store.mode.value,
+        }
+
+    if result["mode_changed"] or (source_kind == "cv_live" and result["source_activated"]):
         await ws_manager.broadcast(
             WsEventType.SYSTEM_STATUS,
             {
                 "component": "telemetry",
                 "status": "online",
-                "detail": f"mode={store.mode.value}, source={payload.source_id}",
+                "mode": store.mode.value,
+                "intersection_id": payload.intersection_id,
+                "source_id": payload.source_id,
+                "detail": f"mode={store.mode.value}, source={payload.source_id}, intersection={payload.intersection_id}",
             },
         )
 
@@ -168,6 +184,11 @@ async def ingest_cv_telemetry(
             "telemetry_source": live_state.telemetry_source,
             "last_source_id": live_state.last_source_id,
             "last_frame_id": live_state.last_frame_id,
+            "mode": store.mode.value,
+            "edge_weights": {
+                k: v.model_dump(mode="json")
+                for k, v in result["updated_edge_weights"].items()
+            },
         },
     )
     await ws_manager.broadcast(

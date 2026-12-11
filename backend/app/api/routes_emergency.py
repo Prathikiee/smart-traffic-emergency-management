@@ -58,7 +58,7 @@ async def ingest_emergency_telemetry(payload: EmergencyDispatchPayload, request:
     store = request.app.state.store
     ws_manager = request.app.state.ws_manager
 
-    preempted = await store.upsert_emergency(
+    preempted, released = await store.upsert_emergency(
         alert=payload.alert,
         route=payload.route,
         v2v_messages=payload.v2v_messages,
@@ -72,7 +72,7 @@ async def ingest_emergency_telemetry(payload: EmergencyDispatchPayload, request:
             WsEventType.V2V_NOTIFICATION,
             {"alerts": [m.model_dump(mode="json") for m in payload.v2v_messages]},
         )
-    for int_id in preempted:
+    for int_id in (*preempted, *released):
         state = store.intersections.get(int_id)
         if state is not None:
             await ws_manager.broadcast(
@@ -90,6 +90,7 @@ async def ingest_emergency_telemetry(payload: EmergencyDispatchPayload, request:
     return {
         "accepted": True,
         "preempted_intersections": preempted,
+        "released_intersections": released,
         "alerts_broadcast": len(payload.v2v_messages),
     }
 

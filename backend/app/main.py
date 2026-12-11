@@ -85,6 +85,8 @@ def create_app() -> FastAPI:
                 # Keep socket open and allow ping/keepalive text frames from client
                 await websocket.receive_text()
         except WebSocketDisconnect:
+            pass
+        finally:
             await ws_manager.disconnect(websocket)
 
     return app

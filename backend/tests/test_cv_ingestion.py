@@ -356,6 +356,36 @@ def test_cv_ingestion_broadcasts_density_and_signal_over_websocket() -> None:
             assert events[1]["payload"]["intersection_id"] == "INT-01"
             assert events[1]["payload"]["telemetry_source"] == "cv_live"
             assert events[1]["payload"]["total_detected_vehicles"] == 12
+            assert events[1]["payload"]["mode"] == "hybrid"
+            assert events[1]["payload"]["edge_weights"]["EDGE_02_01"]["density_score"] == 0.67
+
+            # Second CV intersection connecting later still emits SYSTEM_STATUS, DENSITY_UPDATE, SIGNAL_UPDATE
+            resp2 = client.post(
+                "/api/v1/telemetry/cv",
+                json=_sample_cv_payload(
+                    source_id="cam-int03",
+                    intersection_id="INT-03",
+                    approaches=[
+                        ApproachDensity(
+                            approach_id="INT-03_W",
+                            direction=Direction.W,
+                            total_vehicles=5,
+                            pcu_load=5.0,
+                            density_score=0.33,
+                            congestion_level=CongestionLevel.MODERATE,
+                        )
+                    ],
+                ),
+            )
+            assert resp2.status_code == 200
+            ev4 = ws.receive_json()
+            ev5 = ws.receive_json()
+            ev6 = ws.receive_json()
+            assert [ev4["event"], ev5["event"], ev6["event"]] == [
+                "SYSTEM_STATUS",
+                "DENSITY_UPDATE",
+                "SIGNAL_UPDATE",
+            ]
 
 
 def test_distinguishes_real_cv_from_mock_and_preserves_mock_fallback() -> None:
@@ -393,7 +423,29 @@ def test_distinguishes_real_cv_from_mock_and_preserves_mock_fallback() -> None:
         assert cv_resp.json()["telemetry_source"] == "cv_live"
         assert cv_resp.json()["mode"] == "hybrid"
 
-        # 3. Simulated background mock fallback with skip_if_live_cv=True must not overwrite INT-01
+        # 3. HTTP mock POST and background fallback must NOT overwrite live CV INT-01
+        http_mock_resp = client.post(
+            "/api/v1/telemetry/cv",
+            json=_sample_cv_payload(
+                source_id="mock-int01",
+                intersection_id="INT-01",
+                approaches=[
+                    ApproachDensity(
+                        approach_id="INT-01_E",
+                        direction=Direction.E,
+                        total_vehicles=0,
+                        pcu_load=0.0,
+                        density_score=0.0,
+                        congestion_level=CongestionLevel.LOW,
+                    )
+                ],
+            ),
+        )
+        assert http_mock_resp.status_code == 200
+        assert http_mock_resp.json()["accepted"] is False
+        assert http_mock_resp.json()["skipped"] is True
+        assert http_mock_resp.json()["reason"] == "live_cv_active"
+
         fallback_payload = TrafficDensity(
             source_id="mock-fallback",
             intersection_id="INT-01",
@@ -460,6 +512,7 @@ def test_cv_ingestion_does_not_override_active_emergency_preemption() -> None:
     )
     with TestClient(app) as client:
         client.post("/api/v1/emergency/telemetry", json=dispatch.model_dump(mode="json"))
+        before_signal = client.get("/api/v1/intersections/INT-05").json()["signal"]
 
         cv_resp = client.post(
             "/api/v1/telemetry/cv",
@@ -484,4 +537,54 @@ def test_cv_ingestion_does_not_override_active_emergency_preemption() -> None:
         int05 = client.get("/api/v1/intersections/INT-05").json()
         assert int05["signal"]["control_mode"] == SignalControlMode.PREEMPTED.value
         assert int05["signal"]["preempted_for_vehicle_id"] == "AMB-55"
+        assert int05["signal"]["phase_colors"] == before_signal["phase_colors"]
+        assert int05["signal"]["recommended_phases"] == before_signal["recommended_phases"]
         assert int05["avg_density"] == 0.9
+
+        # Arrival via telemetry releases preempted intersection cleanly
+        arrived = EmergencyDispatchPayload(
+            alert=EmergencyAlert(
+                alert_id="EMG-55",
+                vehicle_id="AMB-55",
+                status=EmergencyStatus.ARRIVED,
+                position=GeoPoint(x=800.0, y=0.0),
+                origin_node="INT-04",
+                destination_node="INT-06",
+                detected_by="gps_beacon",
+            )
+        )
+        rel_resp = client.post("/api/v1/emergency/telemetry", json=arrived.model_dump(mode="json"))
+        assert rel_resp.status_code == 200
+        assert rel_resp.json()["released_intersections"] == ["INT-05"]
+        int05_after = client.get("/api/v1/intersections/INT-05").json()
+        assert int05_after["signal"]["control_mode"] == SignalControlMode.ADAPTIVE.value
+        assert int05_after["signal"]["preempted_for_vehicle_id"] is None
+
+
+def test_dashboard_api_shapes_and_signal_override_compatibility() -> None:
+    app = create_app()
+    with TestClient(app) as client:
+        client.post("/api/v1/telemetry/cv", json=_sample_cv_payload())
+
+        health = client.get("/api/health").json()
+        assert {"status", "service", "version", "mode", "sim_running", "ws_clients", "intersections_loaded", "uptime_sec", "timestamp"} <= set(health.keys())
+
+        topology = client.get("/api/v1/topology").json()
+        assert {"city_name", "intersections", "edges"} <= set(topology.keys())
+
+        weights = client.get("/api/v1/network/weights").json()
+        assert "EDGE_02_01" in weights
+        assert {"edge_id", "from_intersection", "to_intersection", "density_score", "congestion_level", "effective_speed_mps", "travel_time_sec", "blocked"} <= set(weights["EDGE_02_01"].keys())
+
+        state = client.get("/api/v1/state").json()
+        assert {"mode", "sim_running", "sim_step", "topology", "intersections", "edge_weights", "active_emergencies", "active_routes", "recent_v2v_messages", "metrics"} <= set(state.keys())
+        int01 = state["intersections"]["INT-01"]
+        assert {"config", "approaches", "avg_density", "congestion_level", "signal", "latest_recommendation", "telemetry_source", "last_source_id", "total_detected_vehicles"} <= set(int01.keys())
+
+        override_resp = client.post(
+            "/api/v1/signals/INT-01/override",
+            json={"mode": "manual", "force_green_direction": "N", "duration_sec": 40, "reason": "operator_test"},
+        )
+        assert override_resp.status_code == 200
+        assert override_resp.json()["control_mode"] == "manual"
+        assert override_resp.json()["phase_colors"]["N"] == "green"

@@ -22,6 +22,7 @@ from traffic_contracts import (
     RoadEdgeConfig,
     SignalColor,
     SignalControlMode,
+    SignalOverrideRequest,
     SignalTiming,
     SystemMetrics,
     TrafficDensity,
@@ -133,10 +134,11 @@ class TrafficStateStore:
         recommendation: AdaptiveTimingRecommendation | None = None,
         source_kind: str = "cv_live",
         skip_if_live_cv: bool = False,
-    ) -> tuple[IntersectionLiveState, AdaptiveTimingRecommendation | None, bool]:
+    ) -> dict:
         """Store incoming CV density update, compute adaptive timing, and update edge weights.
 
-        Returns ``(live_state, recommendation, mode_changed)``.
+        Returns a dict containing ``live_state``, ``recommendation``, ``mode_changed``,
+        ``source_activated``, ``skipped``, and ``updated_edge_weights``.
         """
         async with self._lock:
             state = self.intersections.get(payload.intersection_id)
@@ -144,17 +146,26 @@ class TrafficStateStore:
                 raise KeyError(f"Unknown intersection_id: {payload.intersection_id}")
 
             if skip_if_live_cv and state.telemetry_source == "cv_live":
-                return (
-                    state.model_copy(deep=True),
-                    state.latest_recommendation.model_copy(deep=True)
-                    if state.latest_recommendation is not None
-                    else None,
-                    False,
-                )
+                return {
+                    "live_state": state.model_copy(deep=True),
+                    "recommendation": (
+                        state.latest_recommendation.model_copy(deep=True)
+                        if state.latest_recommendation is not None
+                        else None
+                    ),
+                    "mode_changed": False,
+                    "source_activated": False,
+                    "skipped": True,
+                    "updated_edge_weights": {},
+                }
+
+            prev_telemetry_source = state.telemetry_source
+            prev_source_id = state.last_source_id
 
             approach_edge_map = {
                 cfg.approach_id: cfg.incoming_edge_id for cfg in state.config.approaches
             }
+            updated_edge_weights: dict[str, EdgeWeight] = {}
 
             for approach in payload.approaches:
                 state.approaches[approach.direction] = approach.model_copy(deep=True)
@@ -168,7 +179,7 @@ class TrafficStateStore:
                         2.0,
                         edge_cfg.speed_limit_mps * (1.0 - 0.75 * approach.density_score),
                     )
-                    self.edge_weights[edge_cfg.edge_id] = EdgeWeight(
+                    new_weight = EdgeWeight(
                         edge_id=edge_cfg.edge_id,
                         from_intersection=edge_cfg.from_intersection,
                         to_intersection=edge_cfg.to_intersection,
@@ -178,6 +189,8 @@ class TrafficStateStore:
                         travel_time_sec=round(edge_cfg.length_m / effective_speed, 2),
                         blocked=edge_weight.blocked,
                     )
+                    self.edge_weights[edge_cfg.edge_id] = new_weight
+                    updated_edge_weights[edge_cfg.edge_id] = new_weight.model_copy(deep=True)
 
             if state.approaches:
                 avg_density = sum(a.density_score for a in state.approaches.values()) / len(state.approaches)
@@ -208,9 +221,13 @@ class TrafficStateStore:
                     self.mode = target_mode
                     mode_changed = True
 
+            source_activated = (
+                prev_telemetry_source != source_kind or prev_source_id != payload.source_id
+            )
+
             computed_rec = recommendation
+            is_adaptive = state.signal.control_mode == SignalControlMode.ADAPTIVE
             if signal_engine is not None:
-                is_adaptive = state.signal.control_mode == SignalControlMode.ADAPTIVE
                 computed_rec = signal_engine.recommend_from_approaches(
                     intersection_id=payload.intersection_id,
                     approaches=state.approaches.values(),
@@ -219,37 +236,85 @@ class TrafficStateStore:
 
             if computed_rec is not None:
                 state.latest_recommendation = computed_rec
-                state.signal.recommended_phases = [
-                    PhaseTiming(
-                        phase_id="NS",
-                        green_directions=[Direction.N, Direction.S],
-                        recommended_green_sec=computed_rec.recommended_ns_green_sec,
-                    ),
-                    PhaseTiming(
-                        phase_id="EW",
-                        green_directions=[Direction.E, Direction.W],
-                        recommended_green_sec=computed_rec.recommended_ew_green_sec,
-                    ),
-                ]
-                state.signal.updated_at = _utc_now()
+                if is_adaptive:
+                    state.signal.recommended_phases = [
+                        PhaseTiming(
+                            phase_id="NS",
+                            green_directions=[Direction.N, Direction.S],
+                            recommended_green_sec=computed_rec.recommended_ns_green_sec,
+                        ),
+                        PhaseTiming(
+                            phase_id="EW",
+                            green_directions=[Direction.E, Direction.W],
+                            recommended_green_sec=computed_rec.recommended_ew_green_sec,
+                        ),
+                    ]
+                    state.signal.updated_at = _utc_now()
 
-            return (
-                state.model_copy(deep=True),
-                computed_rec.model_copy(deep=True) if computed_rec is not None else None,
-                mode_changed,
-            )
+            return {
+                "live_state": state.model_copy(deep=True),
+                "recommendation": (
+                    computed_rec.model_copy(deep=True) if computed_rec is not None else None
+                ),
+                "mode_changed": mode_changed,
+                "source_activated": source_activated,
+                "skipped": False,
+                "updated_edge_weights": updated_edge_weights,
+            }
+
+    async def apply_signal_override(
+        self,
+        intersection_id: str,
+        override: SignalOverrideRequest,
+    ) -> SignalTiming:
+        """Apply an operator or preemption override atomically under store lock."""
+        async with self._lock:
+            state = self.intersections.get(intersection_id)
+            if state is None:
+                raise KeyError(f"Unknown intersection_id: {intersection_id}")
+
+            state.signal.control_mode = override.mode
+            state.signal.reason = override.reason
+            state.signal.updated_at = _utc_now()
+            if override.mode != SignalControlMode.PREEMPTED:
+                state.signal.preempted_for_vehicle_id = None
+
+            if override.force_green_direction is not None:
+                ns_green = override.force_green_direction in (Direction.N, Direction.S)
+                state.signal.current_phase_id = "NS" if ns_green else "EW"
+                state.signal.phase_colors = {
+                    Direction.N: SignalColor.GREEN if ns_green else SignalColor.RED,
+                    Direction.S: SignalColor.GREEN if ns_green else SignalColor.RED,
+                    Direction.E: SignalColor.RED if ns_green else SignalColor.GREEN,
+                    Direction.W: SignalColor.RED if ns_green else SignalColor.GREEN,
+                }
+            if override.duration_sec is not None:
+                state.signal.remaining_sec = float(override.duration_sec)
+
+            return state.signal.model_copy(deep=True)
 
     async def upsert_emergency(
         self,
         alert: EmergencyAlert,
         route: EmergencyRoute | None = None,
         v2v_messages: list[V2VMessage] | None = None,
-    ) -> list[str]:
-        """Update active emergency state, route, V2V log, and apply corridor preemption stubs."""
+    ) -> tuple[list[str], list[str]]:
+        """Update active emergency state, route, V2V log, and corridor preemption.
+
+        Returns ``(preempted_ids, released_ids)``.
+        """
         async with self._lock:
+            released_ids: list[str] = []
             if alert.status in (EmergencyStatus.ARRIVED, EmergencyStatus.CLEARED):
                 self.active_emergencies.pop(alert.vehicle_id, None)
                 self.active_routes.pop(alert.vehicle_id, None)
+                for int_id, state in self.intersections.items():
+                    if state.signal.preempted_for_vehicle_id == alert.vehicle_id:
+                        state.signal.control_mode = SignalControlMode.ADAPTIVE
+                        state.signal.preempted_for_vehicle_id = None
+                        state.signal.reason = f"emergency_{alert.status.value}"
+                        state.signal.updated_at = _utc_now()
+                        released_ids.append(int_id)
             else:
                 self.active_emergencies[alert.vehicle_id] = alert
                 if route is not None:
@@ -261,7 +326,10 @@ class TrafficStateStore:
                 self.total_v2v_alerts_sent += len(v2v_messages)
 
             preempted_ids: list[str] = []
-            if route is not None:
+            if route is not None and alert.status not in (
+                EmergencyStatus.ARRIVED,
+                EmergencyStatus.CLEARED,
+            ):
                 for junction in route.upcoming_intersections:
                     if not junction.preemption_required:
                         continue
@@ -282,7 +350,7 @@ class TrafficStateStore:
                     intersection_state.signal.updated_at = _utc_now()
                     preempted_ids.append(junction.intersection_id)
 
-            return preempted_ids
+            return preempted_ids, released_ids
 
     async def clear_emergency(self, vehicle_id: str) -> list[str]:
         """Clear an emergency vehicle and restore affected preempted signals to adaptive mode."""
