@@ -214,6 +214,8 @@ export interface SystemMetrics {
   total_v2v_alerts_sent: number;
 }
 
+export type TelemetrySourceKind = "none" | "mock" | "cv_live" | "sumo";
+
 export interface IntersectionLiveState {
   config: IntersectionConfig;
   approaches: Partial<Record<Direction, ApproachDensity>>;
@@ -221,6 +223,13 @@ export interface IntersectionLiveState {
   congestion_level: CongestionLevel;
   signal: SignalTiming;
   latest_recommendation?: AdaptiveTimingRecommendation | null;
+  telemetry_source?: TelemetrySourceKind | string;
+  last_source_id?: string | null;
+  last_frame_id?: number | null;
+  last_telemetry_at?: string | null;
+  total_detected_vehicles?: number;
+  latest_detections?: VehicleDetection[];
+  latest_emergency_sightings?: VehicleDetection[];
 }
 
 export interface DashboardSnapshot {

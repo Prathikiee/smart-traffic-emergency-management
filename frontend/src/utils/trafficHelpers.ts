@@ -68,21 +68,42 @@ export function formatControlMode(mode: SignalControlMode): string {
 
 export function formatDataSourceMode(mode: DataSourceMode): {
   label: string;
+  badgeText: string;
   isDemo: boolean;
 } {
   switch (mode) {
     case "mock":
-      return { label: "Mock / Demo", isDemo: true };
+      return { label: "MOCK / SIMULATION", badgeText: "MOCK / SIMULATION", isDemo: true };
     case "cv_live":
-      return { label: "CV Live", isDemo: false };
+      return { label: "LIVE CV", badgeText: "LIVE CV", isDemo: false };
     case "sumo":
-      return { label: "SUMO Sim", isDemo: true };
+      return { label: "MOCK / SIMULATION (SUMO)", badgeText: "MOCK / SIMULATION", isDemo: true };
     case "hybrid":
-      return { label: "Hybrid", isDemo: false };
+      return { label: "HYBRID (CV + MOCK)", badgeText: "HYBRID", isDemo: false };
+  }
+}
+
+export function formatTelemetrySource(source?: string | null): {
+  label: string;
+  color: string;
+  isLive: boolean;
+} {
+  switch (source) {
+    case "cv_live":
+      return { label: "LIVE CV", color: "#10b981", isLive: true };
+    case "mock":
+      return { label: "MOCK / SIMULATION", color: "#f59e0b", isLive: false };
+    case "sumo":
+      return { label: "SIMULATION (SUMO)", color: "#f59e0b", isLive: false };
+    default:
+      return { label: "AWAITING TELEMETRY", color: "#64748b", isLive: false };
   }
 }
 
 export function getIntersectionVehicleCount(state: IntersectionLiveState): number {
+  if (typeof state.total_detected_vehicles === "number") {
+    return state.total_detected_vehicles;
+  }
   const approaches = Object.values(state.approaches ?? {});
   return approaches.reduce((sum, app) => sum + (app?.total_vehicles ?? 0), 0);
 }
