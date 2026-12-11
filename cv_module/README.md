@@ -35,13 +35,26 @@ Where `N_i` is the detected vehicle count in approach `i` and `C_i` is the confi
 ### Sample command with a video file (CPU)
 ```bash
 python -m cv_module.src.runner \
-  --source cv_module/sample_videos/traffic.mp4 \
+  --source "traffic video/Surveillance Camera Footage.mp4" \
   --intersection INT-01 \
   --source-id cam-int01 \
-  --weights yolov8n.pt \
+  --weights cv_module/models/yolo11n.pt \
   --device cpu \
-  --backend-url http://localhost:8000 \
+  --backend-url http://127.0.0.1:8000 \
   --display
+```
+
+### Publish live annotated JPEG frames to the backend stream
+```bash
+python -m cv_module.src.runner \
+  --source "traffic video/Surveillance Camera Footage.mp4" \
+  --intersection INT-01 \
+  --source-id cam-int01 \
+  --weights cv_module/models/yolo11n.pt \
+  --backend-url http://127.0.0.1:8000 \
+  --publish-video \
+  --video-frame-every 2 \
+  --jpeg-quality 80
 ```
 
 ### Dry-run without a running backend (save annotated video)

@@ -13,7 +13,12 @@ import cv2
 
 from cv_module.src.client import BackendTelemetryClient
 from cv_module.src.density import DEFAULT_APPROACH_CAPACITY, DensityEstimator
-from cv_module.src.detector import DEFAULT_WEIGHTS_PATH, YOLOVehicleDetector, draw_detections
+from cv_module.src.detector import (
+    DEFAULT_WEIGHTS_PATH,
+    YOLOVehicleDetector,
+    draw_detections,
+    encode_frame_jpeg,
+)
 from cv_module.src.tracker import VehicleTracker
 from traffic_contracts import TrafficDensity
 
@@ -67,14 +72,19 @@ def run_pipeline(
     display: bool = False,
     output_video: str | None = None,
     dry_run: bool = False,
+    publish_video: bool = False,
+    video_frame_every: int = 2,
+    jpeg_quality: int = 80,
     client: BackendTelemetryClient | None = None,
+    detector: YOLOVehicleDetector | None = None,
 ) -> int:
     """Execute the end-to-end CV detection, tracking, density, and telemetry pipeline."""
-    detector = YOLOVehicleDetector(
-        weights_path=weights_path,
-        conf_threshold=conf_threshold,
-        device=device,
-    )
+    if detector is None:
+        detector = YOLOVehicleDetector(
+            weights_path=weights_path,
+            conf_threshold=conf_threshold,
+            device=device,
+        )
     if not detector.available:
         logger.error("Cannot start CV pipeline: %s", detector.unavailable_reason)
         return 1
@@ -112,6 +122,9 @@ def run_pipeline(
     processed_count = 0
     telemetry_sent = 0
     telemetry_failed = 0
+    frames_published = 0
+    frames_failed = 0
+    publish_interval = max(1, int(video_frame_every))
 
     try:
         while True:
@@ -155,8 +168,31 @@ def run_pipeline(
                 else:
                     telemetry_failed += 1
 
-            if display or output_video:
+            should_publish_frame = (
+                publish_video
+                and client is not None
+                and ((processed_count - 1) % publish_interval == 0)
+            )
+
+            if should_publish_frame or display or output_video:
                 annotated = draw_detections(frame, payload.detections, rois=rois_raw)
+                if should_publish_frame and client is not None:
+                    try:
+                        jpeg_bytes = encode_frame_jpeg(annotated, jpeg_quality=jpeg_quality)
+                        frame_resp = client.send_camera_frame_safe(
+                            intersection_id=intersection_id,
+                            source_id=source_id,
+                            frame_id=frame_idx,
+                            jpeg_bytes=jpeg_bytes,
+                        )
+                        if frame_resp is not None:
+                            frames_published += 1
+                        else:
+                            frames_failed += 1
+                    except Exception as exc:  # noqa: BLE001
+                        frames_failed += 1
+                        logger.error("Failed to encode/publish frame %d: %s", frame_idx, exc)
+
                 if output_video:
                     if writer is None:
                         h, w = annotated.shape[:2]
@@ -178,12 +214,15 @@ def run_pipeline(
             cv2.destroyAllWindows()
 
     logger.info(
-        "Pipeline finished. processed_frames=%d unique_vehicles=%d unique_by_class=%s telemetry_sent=%d telemetry_failed=%d",
+        "Pipeline finished. processed_frames=%d unique_vehicles=%d unique_by_class=%s "
+        "telemetry_sent=%d telemetry_failed=%d frames_published=%d frames_failed=%d",
         processed_count,
         tracker.total_unique_vehicles,
         estimator.get_unique_counts()["by_class"],
         telemetry_sent,
         telemetry_failed,
+        frames_published,
+        frames_failed,
     )
     return 0
 
@@ -213,6 +252,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run detection and density estimation without posting to backend",
     )
+    parser.add_argument(
+        "--publish-video",
+        action="store_true",
+        help="Publish annotated JPEG frames to /api/v1/camera/frames/{intersection_id}",
+    )
+    parser.add_argument(
+        "--video-frame-every",
+        type=int,
+        default=2,
+        help="Publish every Nth processed frame when --publish-video is enabled",
+    )
+    parser.add_argument(
+        "--jpeg-quality",
+        type=int,
+        default=80,
+        help="JPEG encoding quality (1-100) for published camera frames",
+    )
     return parser
 
 
@@ -237,6 +293,9 @@ def main() -> None:
         display=args.display,
         output_video=args.output_video,
         dry_run=args.dry_run,
+        publish_video=args.publish_video,
+        video_frame_every=args.video_frame_every,
+        jpeg_quality=args.jpeg_quality,
     )
     sys.exit(exit_code)
 

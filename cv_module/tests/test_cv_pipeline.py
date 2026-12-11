@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 
+import cv2
 import httpx
 import numpy as np
 import pytest
@@ -23,6 +24,7 @@ from cv_module.src.detector import (
     DetectorUnavailableError,
     YOLOVehicleDetector,
     draw_detections,
+    encode_frame_jpeg,
     map_yolo_class,
 )
 from cv_module.src.runner import process_frame, run_pipeline
@@ -479,3 +481,120 @@ def test_backend_client_4xx_no_retry_and_5xx_retry() -> None:
     resp = client_500.send_density(payload)
     assert calls_500 == 2
     assert resp["accepted"] is True
+
+
+def test_encode_frame_jpeg_and_downscaling() -> None:
+    wide_frame = np.zeros((720, 1920, 3), dtype=np.uint8)
+    jpeg_bytes = encode_frame_jpeg(wide_frame, jpeg_quality=75, max_width=1280)
+    assert jpeg_bytes[:3] == b"\xff\xd8\xff"
+    assert jpeg_bytes[-2:] == b"\xff\xd9"
+
+    decoded = cv2.imdecode(np.frombuffer(jpeg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert decoded is not None
+    assert decoded.shape[1] == 1280
+
+    with pytest.raises(ValueError):
+        encode_frame_jpeg(np.array([], dtype=np.uint8))
+
+
+def test_send_camera_frame_headers_endpoint_and_retries() -> None:
+    attempts = 0
+    captured_headers: dict[str, str] = {}
+    captured_body = b""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts, captured_headers, captured_body
+        attempts += 1
+        assert str(request.url) == "http://127.0.0.1:8000/api/v1/camera/frames/INT-01"
+        if attempts == 1:
+            return httpx.Response(503, text="temporary overload")
+        captured_headers = dict(request.headers)
+        captured_body = request.content
+        return httpx.Response(200, json={"accepted": True, "frame_id": 7})
+
+    client = BackendTelemetryClient(
+        backend_url="http://127.0.0.1:8000",
+        frame_max_retries=2,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(handler),
+    )
+    jpeg_bytes = encode_frame_jpeg(np.zeros((100, 160, 3), dtype=np.uint8))
+    resp = client.send_camera_frame(
+        intersection_id="INT-01",
+        source_id="cam-int01",
+        frame_id=7,
+        jpeg_bytes=jpeg_bytes,
+    )
+    assert attempts == 2
+    assert resp["accepted"] is True
+    assert captured_headers.get("content-type") == "image/jpeg"
+    assert captured_headers.get("x-source-id") == "cam-int01"
+    assert captured_headers.get("x-frame-id") == "7"
+    assert captured_body == jpeg_bytes
+
+    def fail_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    failing_client = BackendTelemetryClient(
+        frame_max_retries=1,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(fail_handler),
+    )
+    assert (
+        failing_client.send_camera_frame_safe(
+            intersection_id="INT-01",
+            source_id="cam-int01",
+            frame_id=1,
+            jpeg_bytes=jpeg_bytes,
+        )
+        is None
+    )
+
+
+def test_runner_publish_interval_and_telemetry_resilience(tmp_path: Path) -> None:
+    video_path = tmp_path / "synthetic.mp4"
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(video_path), fourcc, 10.0, (200, 100))
+    for _ in range(4):
+        writer.write(np.zeros((100, 200, 3), dtype=np.uint8))
+    writer.release()
+
+    weights = tmp_path / "yolo11n.pt"
+    weights.write_bytes(b"fake-weights")
+    detector = YOLOVehicleDetector(weights_path=str(weights), yolo_cls=_FakeYOLO)
+
+    telemetry_frames: list[int] = []
+    published_frame_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/telemetry/cv":
+            body = json.loads(request.content.decode("utf-8"))
+            telemetry_frames.append(body["frame_id"])
+            return httpx.Response(200, json={"accepted": True})
+        if request.url.path == "/api/v1/camera/frames/INT-01":
+            published_frame_ids.append(request.headers["x-frame-id"])
+            # Simulate camera endpoint failure on every request to verify telemetry keeps running
+            return httpx.Response(500, text="camera store error")
+        return httpx.Response(404)
+
+    client = BackendTelemetryClient(
+        backend_url="http://127.0.0.1:8000",
+        max_retries=1,
+        frame_max_retries=1,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(handler),
+    )
+
+    exit_code = run_pipeline(
+        source=str(video_path),
+        intersection_id="INT-01",
+        source_id="cam-int01",
+        publish_video=True,
+        video_frame_every=2,
+        jpeg_quality=70,
+        client=client,
+        detector=detector,
+    )
+    assert exit_code == 0
+    assert telemetry_frames == [1, 2, 3, 4]
+    assert published_frame_ids == ["1", "3"]

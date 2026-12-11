@@ -247,6 +247,29 @@ def draw_detections(
     return annotated
 
 
+def encode_frame_jpeg(
+    frame: np.ndarray,
+    jpeg_quality: int = 80,
+    max_width: int | None = 1280,
+) -> bytes:
+    """Encode a BGR OpenCV frame as JPEG bytes with optional max-width downscaling."""
+    if frame is None or not isinstance(frame, np.ndarray) or frame.size == 0 or frame.ndim < 2:
+        raise ValueError("Invalid or empty image frame provided for JPEG encoding.")
+
+    quality = max(1, min(100, int(jpeg_quality)))
+    image = frame
+    height, width = image.shape[:2]
+    if max_width is not None and max_width > 0 and width > max_width:
+        scale = max_width / float(width)
+        new_height = max(1, int(round(height * scale)))
+        image = cv2.resize(image, (max_width, new_height), interpolation=cv2.INTER_AREA)
+
+    ok, encoded = cv2.imencode(".jpg", image, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    if not ok or encoded is None:
+        raise ValueError("OpenCV failed to encode frame as JPEG.")
+    return encoded.tobytes()
+
+
 class VehicleDetectorStub:
     """Legacy Phase 1 interface stub retained for backward compatibility."""
 
