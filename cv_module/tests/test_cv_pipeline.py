@@ -206,26 +206,48 @@ def test_lane_assignment_and_roi_config_loading() -> None:
             vehicle_class=VehicleClass.CAR,
             confidence=0.9,
             approach_id="unassigned",
-            bbox=BoundingBox(x1=0.60, y1=0.40, x2=0.70, y2=0.50),  # inside INT-01_E
+            bbox=BoundingBox(x1=0.84, y1=0.56, x2=0.96, y2=0.66),  # inside calibrated INT-01_E
         ),
         VehicleDetection(
             track_id=2,
             vehicle_class=VehicleClass.MOTORCYCLE,
             confidence=0.85,
             approach_id="unassigned",
-            bbox=BoundingBox(x1=0.45, y1=0.70, x2=0.55, y2=0.80),  # inside INT-01_S
+            bbox=BoundingBox(x1=0.54, y1=0.10, x2=0.64, y2=0.20),  # inside calibrated INT-01_S
         ),
         VehicleDetection(
             track_id=3,
             vehicle_class=VehicleClass.BUS,
             confidence=0.80,
             approach_id="unassigned",
-            bbox=BoundingBox(x1=0.05, y1=0.05, x2=0.15, y2=0.15),  # outside all ROIs
+            bbox=BoundingBox(x1=0.12, y1=0.18, x2=0.18, y2=0.28),  # sidewalk / pedestrian area
+        ),
+        VehicleDetection(
+            track_id=4,
+            vehicle_class=VehicleClass.CAR,
+            confidence=0.88,
+            approach_id="unassigned",
+            bbox=BoundingBox(x1=0.45, y1=0.75, x2=0.60, y2=0.90),  # rooftop / outside approach lanes
         ),
     ]
 
     assigned = estimator.assign_lanes(detections, configs["cam-int01"].rois)
-    assert [d.approach_id for d in assigned] == ["INT-01_E", "INT-01_S", "unassigned"]
+    assert [d.approach_id for d in assigned] == [
+        "INT-01_E",
+        "INT-01_S",
+        "unassigned",
+        "unassigned",
+    ]
+
+    payload = estimator.aggregate(
+        source_id="cam-int01",
+        intersection_id="INT-01",
+        detections=detections,
+        frame_id=10,
+        fps=30.0,
+    )
+    counts = {app.approach_id: app.total_vehicles for app in payload.approaches}
+    assert counts == {"INT-01_E": 1, "INT-01_S": 1}
 
 
 def test_density_calculation_and_classification() -> None:
