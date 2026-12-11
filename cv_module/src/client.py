@@ -18,7 +18,7 @@ class BackendTelemetryClient:
 
     def __init__(
         self,
-        backend_url: str = "http://localhost:8000",
+        backend_url: str = "http://127.0.0.1:8000",
         timeout_sec: float = 5.0,
         trust_env: bool = False,
         max_retries: int = 3,
@@ -51,9 +51,24 @@ class BackendTelemetryClient:
                     if 400 <= resp.status_code < 500:
                         resp.raise_for_status()
                     resp.raise_for_status()
-                    return resp.json()
+                    data: dict[str, Any] = resp.json()
+                    logger.info(
+                        "Telemetry sent to %s (status=%d, intersection=%s, frame=%d, accepted=%s)",
+                        self.endpoint,
+                        resp.status_code,
+                        payload.intersection_id,
+                        payload.frame_id,
+                        data.get("accepted"),
+                    )
+                    return data
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
+                logger.warning(
+                    "Telemetry POST to %s returned HTTP %d: %s",
+                    self.endpoint,
+                    exc.response.status_code,
+                    exc.response.text,
+                )
                 if 400 <= exc.response.status_code < 500:
                     raise
             except httpx.RequestError as exc:

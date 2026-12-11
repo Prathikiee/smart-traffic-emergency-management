@@ -25,7 +25,7 @@ from cv_module.src.detector import (
     draw_detections,
     map_yolo_class,
 )
-from cv_module.src.runner import run_pipeline
+from cv_module.src.runner import process_frame, run_pipeline
 from cv_module.src.tracker import VehicleTracker
 from traffic_contracts import (
     BoundingBox,
@@ -363,3 +363,119 @@ def test_draw_detections_returns_annotated_copy() -> None:
     assert annotated.shape == frame.shape
     assert np.any(annotated != frame)
     assert np.all(frame == 0)
+
+
+def test_process_frame_and_telemetry_sender_mocked_http(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    weights = tmp_path / "yolo11n.pt"
+    weights.write_bytes(b"fake-weights")
+
+    # Detection inside calibrated INT-01_E: frame is 200x100, FakeYOLO puts car at [20..60, 10..40]
+    # and bus at [110..170, 40..60] -> centers (0.20, 0.25) and (0.70, 0.50).
+    # Use a custom ROI covering (0.70, 0.50) to verify nonzero approach telemetry transmission.
+    cam_cfg = CameraROIConfig(
+        source_id="cam-int01",
+        intersection_id="INT-01",
+        rois=[
+            LaneROI(
+                approach_id="INT-01_E",
+                direction=Direction.E,
+                polygon_norm=[(0.50, 0.30), (0.95, 0.30), (0.95, 0.70), (0.50, 0.70)],
+                capacity=10,
+            )
+        ],
+    )
+    detector = YOLOVehicleDetector(weights_path=str(weights), yolo_cls=_FakeYOLO)
+    tracker = VehicleTracker()
+    estimator = DensityEstimator(camera_configs={"cam-int01": cam_cfg})
+
+    sent_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "http://127.0.0.1:8000/api/v1/telemetry/cv"
+        body = json.loads(request.content.decode("utf-8"))
+        sent_bodies.append(body)
+        return httpx.Response(
+            200,
+            json={"accepted": True, "intersection_id": body["intersection_id"]},
+        )
+
+    client = BackendTelemetryClient(
+        max_retries=2,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(handler),
+    )
+    assert client.endpoint == "http://127.0.0.1:8000/api/v1/telemetry/cv"
+
+    frame = np.zeros((100, 200, 3), dtype=np.uint8)
+    payload = process_frame(
+        frame=frame,
+        detector=detector,
+        tracker=tracker,
+        estimator=estimator,
+        source_id="cam-int01",
+        intersection_id="INT-01",
+        frame_id=1,
+        fps=10.0,
+    )
+
+    with caplog.at_level("INFO"):
+        resp = client.send_density_safe(payload)
+
+    assert resp is not None
+    assert resp["accepted"] is True
+    assert len(sent_bodies) == 1
+    body = sent_bodies[0]
+    assert body["source_id"] == "cam-int01"
+    assert body["intersection_id"] == "INT-01"
+    assert body["frame_id"] == 1
+    assert body["approaches"][0]["approach_id"] == "INT-01_E"
+    assert body["approaches"][0]["total_vehicles"] == 1
+    assert body["approaches"][0]["density_score"] == pytest.approx(0.1)
+    assert body["approaches"][0]["congestion_level"] == "low"
+    assert "Telemetry sent to http://127.0.0.1:8000/api/v1/telemetry/cv" in caplog.text
+
+
+def test_backend_client_4xx_no_retry_and_5xx_retry() -> None:
+    calls = 0
+
+    def handler_404(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(404, json={"detail": "Unknown intersection_id"})
+
+    client_404 = BackendTelemetryClient(
+        max_retries=3,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(handler_404),
+    )
+    payload = TrafficDensity(
+        source_id="cam-int01",
+        intersection_id="UNKNOWN",
+        frame_id=1,
+        fps=1.0,
+        approaches=[],
+        detections=[],
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        client_404.send_density(payload)
+    assert calls == 1
+
+    calls_500 = 0
+
+    def handler_500_then_200(request: httpx.Request) -> httpx.Response:
+        nonlocal calls_500
+        calls_500 += 1
+        if calls_500 == 1:
+            return httpx.Response(503, text="Service Unavailable")
+        return httpx.Response(200, json={"accepted": True, "intersection_id": "INT-01"})
+
+    client_500 = BackendTelemetryClient(
+        max_retries=2,
+        retry_backoff_sec=0.0,
+        transport=httpx.MockTransport(handler_500_then_200),
+    )
+    resp = client_500.send_density(payload)
+    assert calls_500 == 2
+    assert resp["accepted"] is True
