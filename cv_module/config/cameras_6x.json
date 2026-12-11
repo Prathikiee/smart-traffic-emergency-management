@@ -1,0 +1,34 @@
+{
+  "cameras": [
+    {
+      "source_id": "cam-int01",
+      "intersection_id": "INT-01",
+      "video_path": "traffic video/Surveillance Camera Footage.mp4"
+    },
+    {
+      "source_id": "cam-int02",
+      "intersection_id": "INT-02",
+      "video_path": "traffic video/4K camera example for Traffic Monitoring Road.mp4"
+    },
+    {
+      "source_id": "cam-int03",
+      "intersection_id": "INT-03",
+      "video_path": "traffic video/FASTEST AMBULANCE EVER!.mp4"
+    },
+    {
+      "source_id": "cam-int04",
+      "intersection_id": "INT-04",
+      "video_path": "traffic video/Shocking CCTV of ambulance responding to 999 call stuck behind car.mp4"
+    },
+    {
+      "source_id": "cam-int05",
+      "intersection_id": "INT-05",
+      "video_path": "traffic video/The CCTV People Demo 2.mp4"
+    },
+    {
+      "source_id": "cam-int06",
+      "intersection_id": "INT-06",
+      "video_path": "traffic video/Traffic Flow In The Highway - 4K Stock Videos _ NoCopyright _ AllVideoFree.mp4"
+    }
+  ]
+}

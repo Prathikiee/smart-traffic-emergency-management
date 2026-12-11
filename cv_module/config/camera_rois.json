@@ -17,6 +17,108 @@
           "polygon_norm": [[0.53, 0.0], [0.76, 0.0], [0.62, 0.28], [0.44, 0.21]]
         }
       ]
+    },
+    {
+      "source_id": "cam-int02",
+      "intersection_id": "INT-02",
+      "rois": [
+        {
+          "approach_id": "INT-02_W",
+          "direction": "W",
+          "capacity": 15,
+          "polygon_norm": [[0.02, 0.15], [0.35, 0.05], [0.48, 0.95], [0.02, 0.95]]
+        },
+        {
+          "approach_id": "INT-02_E",
+          "direction": "E",
+          "capacity": 15,
+          "polygon_norm": [[0.42, 0.05], [0.68, 0.05], [0.98, 0.52], [0.60, 0.52]]
+        },
+        {
+          "approach_id": "INT-02_S",
+          "direction": "S",
+          "capacity": 15,
+          "polygon_norm": [[0.52, 0.55], [0.98, 0.55], [0.98, 0.96], [0.52, 0.96]]
+        }
+      ]
+    },
+    {
+      "source_id": "cam-int03",
+      "intersection_id": "INT-03",
+      "rois": [
+        {
+          "approach_id": "INT-03_W",
+          "direction": "W",
+          "capacity": 15,
+          "polygon_norm": [[0.05, 0.30], [0.55, 0.25], [0.55, 0.95], [0.05, 0.95]]
+        },
+        {
+          "approach_id": "INT-03_S",
+          "direction": "S",
+          "capacity": 15,
+          "polygon_norm": [[0.55, 0.15], [0.95, 0.15], [0.95, 0.95], [0.55, 0.95]]
+        }
+      ]
+    },
+    {
+      "source_id": "cam-int04",
+      "intersection_id": "INT-04",
+      "rois": [
+        {
+          "approach_id": "INT-04_N",
+          "direction": "N",
+          "capacity": 15,
+          "polygon_norm": [[0.05, 0.05], [0.95, 0.05], [0.95, 0.38], [0.05, 0.38]]
+        },
+        {
+          "approach_id": "INT-04_E",
+          "direction": "E",
+          "capacity": 15,
+          "polygon_norm": [[0.15, 0.25], [0.99, 0.45], [0.99, 0.95], [0.35, 0.70]]
+        }
+      ]
+    },
+    {
+      "source_id": "cam-int05",
+      "intersection_id": "INT-05",
+      "rois": [
+        {
+          "approach_id": "INT-05_N",
+          "direction": "N",
+          "capacity": 15,
+          "polygon_norm": [[0.15, 0.05], [0.65, 0.05], [0.65, 0.35], [0.15, 0.35]]
+        },
+        {
+          "approach_id": "INT-05_W",
+          "direction": "W",
+          "capacity": 15,
+          "polygon_norm": [[0.02, 0.25], [0.45, 0.25], [0.45, 0.65], [0.02, 0.65]]
+        },
+        {
+          "approach_id": "INT-05_E",
+          "direction": "E",
+          "capacity": 15,
+          "polygon_norm": [[0.45, 0.20], [0.85, 0.20], [0.85, 0.55], [0.45, 0.55]]
+        }
+      ]
+    },
+    {
+      "source_id": "cam-int06",
+      "intersection_id": "INT-06",
+      "rois": [
+        {
+          "approach_id": "INT-06_N",
+          "direction": "N",
+          "capacity": 15,
+          "polygon_norm": [[0.18, 0.20], [0.50, 0.20], [0.45, 0.98], [0.12, 0.98]]
+        },
+        {
+          "approach_id": "INT-06_W",
+          "direction": "W",
+          "capacity": 15,
+          "polygon_norm": [[0.50, 0.20], [0.82, 0.20], [0.88, 0.98], [0.48, 0.98]]
+        }
+      ]
     }
   ]
 }

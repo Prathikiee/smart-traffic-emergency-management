@@ -153,9 +153,10 @@ def run_pipeline(
                 for app in payload.approaches
             ]
             logger.info(
-                "frame=%d intersection=%s detections=%d unique_total=%d | %s",
-                frame_idx,
+                "[%s|%s] frame=%d detections=%d unique_total=%d | %s",
+                source_id,
                 intersection_id,
+                frame_idx,
                 len(payload.detections),
                 tracker.total_unique_vehicles,
                 ", ".join(summary_parts) if summary_parts else "no ROIs configured",
@@ -214,8 +215,10 @@ def run_pipeline(
             cv2.destroyAllWindows()
 
     logger.info(
-        "Pipeline finished. processed_frames=%d unique_vehicles=%d unique_by_class=%s "
+        "[%s|%s] Pipeline finished. processed_frames=%d unique_vehicles=%d unique_by_class=%s "
         "telemetry_sent=%d telemetry_failed=%d frames_published=%d frames_failed=%d",
+        source_id,
+        intersection_id,
         processed_count,
         tracker.total_unique_vehicles,
         estimator.get_unique_counts()["by_class"],

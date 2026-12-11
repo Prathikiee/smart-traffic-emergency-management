@@ -27,6 +27,12 @@ from cv_module.src.detector import (
     encode_frame_jpeg,
     map_yolo_class,
 )
+from cv_module.src.multi_runner import (
+    DEFAULT_MULTI_CAMERA_CONFIG,
+    CameraFeedConfig,
+    build_worker_command,
+    load_camera_feeds,
+)
 from cv_module.src.runner import process_frame, run_pipeline
 from cv_module.src.tracker import VehicleTracker
 from traffic_contracts import (
@@ -598,3 +604,66 @@ def test_runner_publish_interval_and_telemetry_resilience(tmp_path: Path) -> Non
     assert exit_code == 0
     assert telemetry_frames == [1, 2, 3, 4]
     assert published_frame_ids == ["1", "3"]
+
+
+def test_six_camera_config_and_roi_alignment() -> None:
+    feeds = load_camera_feeds(DEFAULT_MULTI_CAMERA_CONFIG, check_exists=True)
+    assert len(feeds) == 6
+    assert [f.intersection_id for f in feeds] == [
+        "INT-01",
+        "INT-02",
+        "INT-03",
+        "INT-04",
+        "INT-05",
+        "INT-06",
+    ]
+    assert [f.source_id for f in feeds] == [
+        "cam-int01",
+        "cam-int02",
+        "cam-int03",
+        "cam-int04",
+        "cam-int05",
+        "cam-int06",
+    ]
+    assert len({f.video_path for f in feeds}) == 6
+
+    roi_path = Path(__file__).resolve().parents[1] / "config" / "camera_rois.json"
+    roi_configs = load_camera_rois(roi_path)
+    for feed in feeds:
+        assert feed.source_id in roi_configs
+        assert roi_configs[feed.source_id].intersection_id == feed.intersection_id
+        assert len(roi_configs[feed.source_id].rois) >= 2
+
+
+def test_multi_runner_rejects_duplicates_and_builds_isolated_commands(tmp_path: Path) -> None:
+    dup_cfg = tmp_path / "dup.json"
+    dup_cfg.write_text(
+        json.dumps(
+            {
+                "cameras": [
+                    {"source_id": "cam-int01", "intersection_id": "INT-01", "video_path": "a.mp4"},
+                    {"source_id": "cam-int01", "intersection_id": "INT-02", "video_path": "b.mp4"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate source_id"):
+        load_camera_feeds(dup_cfg)
+
+    feed = CameraFeedConfig(
+        source_id="cam-int03",
+        intersection_id="INT-03",
+        video_path="traffic video/FASTEST AMBULANCE EVER!.mp4",
+    )
+    cmd = build_worker_command(
+        feed=feed,
+        backend_url="http://127.0.0.1:8000",
+        sample_every=3,
+        max_frames=10,
+        publish_video=True,
+    )
+    assert "--intersection" in cmd and "INT-03" in cmd
+    assert "--source-id" in cmd and "cam-int03" in cmd
+    assert "--publish-video" in cmd
+    assert "--max-frames" in cmd and "10" in cmd

@@ -68,7 +68,19 @@ python -m cv_module.src.runner \
 
 ### Webcam input
 ```bash
-python -m cv_module.src.runner --source 0 --weights yolov8n.pt --display
+python -m cv_module.src.runner --source 0 --weights cv_module/models/yolo11n.pt --display
+```
+
+### Six-camera simultaneous pipeline (`INT-01` .. `INT-06`)
+Launch all six configured traffic videos concurrently (each in an isolated worker process with its own tracker, frame counter, telemetry sender, and JPEG frame publisher):
+
+```powershell
+.\cv_module\run_six_cameras.ps1
+```
+
+Or run the multi-camera launcher directly:
+```powershell
+python -m cv_module.src.multi_runner --backend-url http://127.0.0.1:8000 --sample-every 3 --video-frame-every 2 --jpeg-quality 80
 ```
 
 ## Running Tests
